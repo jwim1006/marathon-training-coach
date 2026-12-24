@@ -73,7 +73,7 @@ def _read_json(name: str, default: Any) -> Any:
 def _write_json(name: str, payload: Any) -> None:
     path = _path(name)
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-    tmp = path + '.tmp'
+    tmp = f'{path}.{os.getpid()}.tmp'     # a chat and a scheduled job can save at the same moment
     with open(tmp, 'w', encoding='utf-8') as f:
         json.dump(payload, f, indent=2, ensure_ascii=False)
     os.chmod(tmp, 0o600)
