@@ -87,11 +87,11 @@ def day_cell(activities: List[Dict], sessions: Dict[str, Dict], race: str = '') 
         parts.append(f'**{cell_text(race)}**')
     gym = sum(a['minutes'] for a in activities if history.is_strength(a))
     if gym:
-        parts.append(f'+ gym {gym:.0f} min')
+        parts.append(f'Gym {gym:.0f} min')
     for label, pattern in OTHER_SPORTS:
         if any(a['type'].lower() == label or (a['type'] == 'Workout' and pattern.search(a['name'] or ''))
                for a in activities if not history.is_run(a)):
-            parts.append(f'+ {label}')
+            parts.append(label.capitalize())
     return '<br />'.join(parts)
 
 

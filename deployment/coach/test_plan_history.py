@@ -459,7 +459,7 @@ class MarathonPageTests(Isolated):
         self.assertEqual(cells[1], "Rest")
         self.assertIn("5 × 1000 m @ 4:05", cells[2])
         self.assertIn("Easy / with \\*friends\\*", cells[3])    # titles cannot break the table
-        self.assertIn("+ gym 20 min", cells[3])
+        self.assertIn("Gym 20 min", cells[3])
         self.assertIn("**30.0 km @ 5:00**", cells[7])
         self.assertEqual(cells[8], "**50**")
         self.assertIn("City Marathon, 3:10:00", rows[-1])
