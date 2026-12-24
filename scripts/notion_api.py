@@ -156,6 +156,10 @@ class Notion:
     def markdown(self, page_id: str) -> str:
         return self.request('GET', f'pages/{page_id}/markdown').get('markdown', '')
 
+    def replace_markdown(self, page_id: str, text: str) -> None:
+        self.request('PATCH', f'pages/{page_id}/markdown', {
+            'type': 'replace_content', 'replace_content': {'new_str': text}})
+
     def rows(self, data_source: str, names: List[str]) -> List[Dict]:
         """Every row as {property name: value} plus '_id'. Properties must be named to be returned."""
         out, cursor = [], None

@@ -19,6 +19,8 @@ from typing import Any, Dict, List, Optional, Tuple
 from notion_api import Notion, NotionError, parse_id, to_property
 
 PLAN_PAGE = 'Training plan'
+COMPARE_PAGE = 'Marathon comparison'
+PAGES = {PLAN_PAGE, COMPARE_PAGE}
 
 SCHEMAS: Dict[str, Dict[str, str]] = {
     'Races': {
@@ -36,7 +38,7 @@ SCHEMAS: Dict[str, Dict[str, str]] = {
         'Strength sessions': 'number', 'Fitness (CTL)': 'number', 'Review': 'rich_text'},
     'Training blocks': {
         'Race': 'title', 'Race date': 'date', 'Finish': 'rich_text', 'Average week km': 'number',
-        'Peak week km': 'number', 'Longest run km': 'number', 'Runs 30 km+': 'number',
+        'Peak week km': 'number', 'Longest run km': 'number', 'Runs 28 km+': 'number',
         'Strength sessions': 'number', 'Fitness (CTL)': 'number', 'Weeks with data': 'number',
         'Weekly km': 'rich_text'},
 }
@@ -47,7 +49,7 @@ OPTIONS = {'Races': ['Planned', 'Completed', 'Cancelled'],
 LAYOUT = [
     ('Now', 'What to do this week, and what is coming up.', ['Weeks', 'Checkpoints', 'Races']),
     ('The plan', 'The goal, the phases and the race plan.', [PLAN_PAGE]),
-    ('Looking back', 'Filled in by the coach.', ['Months', 'Training blocks']),
+    ('Looking back', 'Filled in by the coach.', [COMPARE_PAGE, 'Training blocks', 'Months']),
 ]
 
 
@@ -113,7 +115,7 @@ class PlanStore:
             title = (block.get(kind) or {}).get('title') if kind in ('child_page', 'child_database') else None
             if not title or title in ids:
                 continue
-            if kind == 'child_page' and title == PLAN_PAGE:
+            if kind == 'child_page' and title in PAGES:
                 ids[title] = block['id']
             elif kind == 'child_database' and title in SCHEMAS:
                 ids[title] = self.client.data_source_id(block['id'])
@@ -126,11 +128,14 @@ class PlanStore:
             raise NotionError(f'"{name}" was not found under the Marathon page. Run notion_plan.py setup.')
         return found
 
+    def page_id(self, name: str) -> str:
+        return self._id(name)
+
     # --- reading -----------------------------------------------------------
 
     def _fetch(self, name: str) -> Any:
         def get() -> Any:
-            if name == PLAN_PAGE:
+            if name in PAGES:
                 return self.client.markdown(self._id(name))
             return self.client.rows(self._id(name), list(SCHEMAS[name]))
         try:
@@ -192,8 +197,9 @@ class PlanStore:
             for name in names:
                 if name in ids:
                     continue
-                if name == PLAN_PAGE:
-                    ids[name] = self.client.create_page(self.parent, name, plan_markdown)
+                if name in PAGES:
+                    text = plan_markdown if name == PLAN_PAGE else 'Filled in by notion_plan.py publish-history.'
+                    ids[name] = self.client.create_page(self.parent, name, text)
                 else:
                     config = {column: {kind: {'options': [{'name': o} for o in OPTIONS[name]]} if kind == 'select' else {}}
                               for column, kind in SCHEMAS[name].items()}

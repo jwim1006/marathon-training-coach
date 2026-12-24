@@ -306,8 +306,9 @@ def qualifies_as_strength(activity: Dict, min_duration_min: int) -> bool:
     """True if activity is a strength type AND meets the minimum duration."""
     if not is_strength_activity(activity):
         return False
-    duration_min = safe_float(activity.get('moving_time'), 0) / 60.0
-    return duration_min >= min_duration_min
+    # Garmin's moving time leaves out the rests between sets, so use total time when it is known.
+    seconds = max(safe_float(activity.get('moving_time'), 0), safe_float(activity.get('elapsed_time'), 0))
+    return seconds / 60.0 >= min_duration_min
 
 
 def summarize_strength(activities: List[Dict], target_per_week: int = 2,

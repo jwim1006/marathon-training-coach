@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import coach_bot
 import garmin_fetcher
 import history
+import marathon_pages
 import notion_api
 import notion_plan
 import plan_store
@@ -44,7 +45,7 @@ class FakeNotion(notion_api.Notion):
         if method == "GET" and kind == "blocks":
             return {"results": self.blocks, "has_more": False, "next_cursor": None}
         if method == "GET" and path.endswith("/markdown"):
-            return {"markdown": self.markdowns[rest.split("/")[0]]}
+            return {"markdown": self.markdowns.get(rest.split("/")[0], "")}
         if method == "GET" and kind == "databases":
             return {"data_sources": [{"id": "ds-" + rest}]}
         if method == "POST" and path == "databases":
@@ -74,6 +75,9 @@ class FakeNotion(notion_api.Notion):
             return {"id": new}
         if method == "PATCH" and kind == "blocks":
             self.blocks += [{"id": f"b{len(self.blocks)}", **b} for b in body["children"]]
+            return {}
+        if method == "PATCH" and path.endswith("/markdown"):
+            self.markdowns[rest.split("/")[0]] = body["replace_content"]["new_str"]
             return {}
         if method == "PATCH" and kind == "pages":
             page = self.pages[rest]
@@ -176,7 +180,7 @@ class PlanStoreTests(Isolated):
         self.assertEqual(notion_plan.setup(seed, True)["rows_added"], {"Races": 2, "Weeks": 1})
         page = [(b.get(b["type"]) or {}).get("title") or b["type"] for b in self.notion.blocks]
         self.assertEqual(page, ["heading_2", "paragraph", "Weeks", "Checkpoints", "Races", "heading_2", "paragraph",
-                                "Training plan", "heading_2", "paragraph", "Months", "Training blocks"])
+                                "Training plan", "heading_2", "paragraph", "Marathon comparison", "Training blocks", "Months"])
         plan_store.store().upsert("Weeks", "2030-11-25", {"Target km": "60"})
         self.new_process()
         self.assertEqual(notion_plan.setup(seed, True), {"created": [], "rows_added": {}})
@@ -274,7 +278,7 @@ class HistoryTests(Isolated):
 
     def test_steady_load_converges(self):
         first = date(2025, 1, 1)
-        acts = [{"day": (first + timedelta(days=i)).isoformat(), "type": "Run", "minutes": 60, "hr": utils.VT1_HR}
+        acts = [{"day": (first + timedelta(days=i)).isoformat(), "type": "Run", "km": 10, "minutes": 60, "hr": utils.VT1_HR}
                 for i in range(400)]
         fit = history.fitness(acts, first + timedelta(days=399))
         self.assertAlmostEqual(fit["fitness_ctl"], 100, delta=0.1)
@@ -289,7 +293,7 @@ class HistoryTests(Isolated):
             week_one = history.monday(date.fromisoformat(race)) - timedelta(weeks=15)
             for w in range(16):
                 n += 1
-                acts.append(activity(n, f"{week_one + timedelta(weeks=w, days=6)}T09:00:00Z", 42.2 if w == 15 else km + w))
+                acts.append(activity(n, f"{week_one + timedelta(weeks=w, days=6)}T09:00:00Z", 42.2 if w == 15 else km + w, 200))
         history.upsert(db, "garmin", acts)
         block = history.blocks(db, races, date(2026, 5, 1))[0]
         self.assertEqual((block["weeks"], block["peak_week_km"], block["longest_run_km"], block["average_week_km"]),
@@ -421,6 +425,99 @@ class HistoryTests(Isolated):
         week = plan_store.store().read("Weeks")
         self.assertEqual((len(week), week[0]["Target km"], week[0]["Actual km"], week[0]["Review"]), (1, "50", 12, "Good week"))
         self.assertEqual(plan_store.store().read("Months")[0]["Review"], "Solid")
+
+
+def lap(metres, seconds, hr):
+    return {"distance": metres, "moving_time": seconds, "average_heartrate": hr, "max_heartrate": hr + 5,
+            "average_speed": metres / seconds}
+
+
+class MarathonPageTests(Isolated):
+    RACE = {"Race": "City Marathon", "Date": "2026-10-18", "Distance km": 42.195, "Status": "Completed", "Finish": "3:10:00"}
+
+    def fill(self):
+        """Three days in the week of 14 September 2026: reps, a named easy run with gym, a long run."""
+        db = history.connect()
+        history.upsert(db, "garmin", [
+            {**activity(1, "2026-09-15T07:00:00Z", 12, 60, 170), "name": "Town Running"},
+            {**activity(2, "2026-09-16T07:00:00Z", 8, 50, 135), "name": "Easy | with *friends*"},
+            {**activity(3, "2026-09-16T18:00:00Z", 0, 9, 90, "WeightTraining"), "elapsed_time": 20 * 60},
+            {**activity(4, "2026-09-20T07:00:00Z", 30, 150, 165), "name": "Town Running"},
+            {**activity(5, "2026-10-18T09:00:00Z", 42.5, 190, 182), "name": "Town Running"}])
+        reps = [lap(2000, 720, 140)] + [x for _ in range(5) for x in (lap(1000, 245, 188), lap(400, 180, 150))]
+        history.save_laps(db, "garmin", 1, reps, "km_reps")
+        return db
+
+    def test_page_shows_the_week_like_a_training_sheet(self):
+        notion_plan.setup(self.seed(Races=[self.RACE]), True)
+        page = marathon_pages.block_page(self.fill(), plan_store.load_races()[0], plan_store.load_races(),
+                                         marathon_pages.key_sessions(history.connect()))
+        rows = [l for l in page.splitlines() if l.startswith("| **")]
+        self.assertEqual(len(rows), 16)
+        week = next(l for l in rows if "14 Sep" in l)
+        cells = [c.strip() for c in week.replace("\\|", "/").strip("|").split(" | ")]
+        self.assertEqual(cells[1], "Rest")
+        self.assertIn("5 × 1000 m @ 4:05", cells[2])
+        self.assertIn("Easy / with \\*friends\\*", cells[3])    # titles cannot break the table
+        self.assertIn("+ gym 20 min", cells[3])
+        self.assertIn("**30.0 km @ 5:00**", cells[7])
+        self.assertEqual(cells[8], "**50**")
+        self.assertIn("City Marathon, 3:10:00", rows[-1])
+        self.assertIn("**0**", rows[-1])                          # the race is not training distance
+
+    def test_notes_survive_a_rebuild(self):
+        notion_plan.setup(self.seed(Races=[self.RACE]), True)
+        self.fill()
+        notion_plan.publish_history()
+        row = plan_store.store().read("Training blocks")[0]["_id"]
+        self.assertIn(marathon_pages.NOTES_START, self.notion.markdowns[row])
+        self.notion.markdowns[row] += "\n\nFelt great.\n\n## My heading\n\nMore."
+        self.new_process()
+        notion_plan.publish_history()
+        text = self.notion.markdowns[row]
+        self.assertTrue(text.endswith("Felt great.\n\n## My heading\n\nMore."))
+        self.assertEqual((text.count("## Week by week"), text.count("\n## Notes")), (1, 1))
+        compare = self.notion.markdowns[plan_store.store().page_id(plan_store.COMPARE_PAGE)]
+        self.assertIn("City Marathon 2026", compare)
+
+    def test_only_the_block_under_way_is_refreshed_each_week(self):
+        later = {"Race": "Next Marathon", "Date": "2027-12-05", "Distance km": 42.195, "Status": "Planned"}
+        notion_plan.setup(self.seed(Races=[self.RACE, later], Weeks=[
+            {"Week": "2027-08-16", "Start": "2027-08-16", "Target km": "65"}]), True)
+        db, store, races = self.fill(), plan_store.store(), plan_store.load_races()
+        run = lambda day: marathon_pages.publish(db, store, races, current_only=True, today=day)
+        self.assertEqual(run(date(2027, 3, 1)), [])
+        self.assertEqual(run(date(2027, 8, 22)), ["Next Marathon"])
+        row = plan_store.find_row(store.read("Training blocks"), "Race", "Next Marathon")
+        self.assertIn("Plan km", self.notion.markdowns[row["_id"]])
+        self.assertIn("| 65 |", self.notion.markdowns[row["_id"]])
+        compare = self.notion.markdowns[store.page_id(plan_store.COMPARE_PAGE)]
+        self.assertIn("Next Marathon 2027 | City Marathon 2026", compare)     # side by side, same week
+
+
+class CountingTests(Isolated):
+    def test_strava_is_ignored_once_garmin_covers_the_past(self):
+        db = history.connect()
+        history.upsert(db, "garmin", [activity(1, "2026-08-08T11:02:00Z", 8)])
+        history.upsert(db, "strava", [activity(2, "x", 8, local="2026-08-08T18:02:00Z", kind="VirtualRun")])
+        self.assertEqual(len(history.load(db)), 2)
+        history._meta(db, "garmin_import_done", "2026-12-24")
+        self.assertEqual([r["id"] for r in history.load(db)], ["1"])
+
+    def test_strength_uses_total_time(self):
+        gym = {**activity(1, "2026-08-04T18:00:00Z", 0, 9, 90, "WeightTraining"), "elapsed_time": 16 * 60}
+        db = history.connect()
+        history.upsert(db, "garmin", [gym])
+        self.assertEqual(history.week(db, date(2026, 8, 4))["strength_sessions"], 1)
+        self.assertTrue(utils.qualifies_as_strength(gym, 15))
+        self.assertFalse(utils.qualifies_as_strength({**gym, "elapsed_time": 0}, 15))
+
+    def test_rides_and_hikes_are_not_long_runs(self):
+        db = history.connect()
+        history.upsert(db, "garmin", [activity(1, "2026-08-04T07:00:00Z", 46, 150), activity(2, "2026-08-05T07:00:00Z", 40, 500),
+                                      activity(3, "2026-08-06T07:00:00Z", 12, 60)])
+        n = history.week(db, date(2026, 8, 4))
+        self.assertEqual((n["km"], n["longest_km"]), (52, 12))
 
 
 class ScoreTests(unittest.TestCase):

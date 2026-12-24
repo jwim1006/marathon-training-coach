@@ -45,6 +45,7 @@ RUN_TYPES = {'Run', 'VirtualRun', 'TrailRun'}
 STRENGTH_TYPES = {'WeightTraining', 'Crossfit'}
 BLOCK_WEEKS = 16
 MARATHON_KM = 42.0
+HIKE_PACE = 8.0                  # min/km
 SAME_START_SECONDS = 5 * 60      # two sources recording one activity
 PAGE_SIZE = 100
 PAGE_PAUSE_SECONDS = 5
@@ -191,7 +192,16 @@ def load(db: sqlite3.Connection, start: Optional[date] = None, end: Optional[dat
     lo = (start - timedelta(days=1)).isoformat() if start else '0000'
     hi = (end + timedelta(days=1)).isoformat() if end else '9999'
     rows = [dict(r) for r in db.execute(
-        'SELECT * FROM activities WHERE day BETWEEN ? AND ? ORDER BY start', (lo, hi))]
+        'SELECT a.*, x.elapsed_minutes FROM activities a LEFT JOIN activity_extras x USING (source, id) '
+        'WHERE day BETWEEN ? AND ? ORDER BY start', (lo, hi))]
+    if _meta(db, 'garmin_import_done'):
+        # Garmin now covers the whole past. Matching on start time alone let Zwift runs through
+        # twice, because Strava labels their local time in another time zone.
+        rows = [r for r in rows if r['source'] == 'garmin']
+    for r in rows:
+        elapsed = r.pop('elapsed_minutes')
+        if r['type'] in STRENGTH_TYPES and elapsed:
+            r['minutes'] = max(r['minutes'], elapsed)   # moving time drops the rests between sets
     garmin: Dict[str, List[datetime]] = {}
     for r in rows:
         if r['source'] == 'garmin':
@@ -217,7 +227,19 @@ def monday(d: date) -> date:
 
 
 def is_run(a: Dict) -> bool:
-    return a['type'] in RUN_TYPES
+    if a['type'] not in RUN_TYPES:
+        return False
+    # A bike ride recorded as a run: far too fast for its length.
+    return not (a['km'] >= 25 and a['minutes'] / a['km'] < 3.3)
+
+
+def is_strength(a: Dict) -> bool:
+    return a['type'] in STRENGTH_TYPES and a['minutes'] >= get_strength_min_duration_min()
+
+
+def is_hike(a: Dict) -> bool:
+    """An all-day trail outing: its km count, but it is not a long run."""
+    return a['km'] >= 20 and a['minutes'] / a['km'] > HIKE_PACE
 
 
 def easy_pace_limit() -> float:
@@ -261,14 +283,12 @@ def summarise(activities: List[Dict]) -> Dict[str, Any]:
     limit = easy_pace_limit()
     easy = [a for a in runs if a['hr'] and a['km'] >= 3 and a['minutes'] / a['km'] >= limit]
     minutes = sum(a['minutes'] for a in easy)
-    min_strength = get_strength_min_duration_min()
     return {
         'km': round(sum(a['km'] for a in runs), 1),
         'runs': len(runs),
-        'longest_km': round(max((a['km'] for a in runs), default=0), 1),
+        'longest_km': round(max((a['km'] for a in runs if not is_hike(a)), default=0), 1),
         'easy_run_hr': round(sum(a['hr'] * a['minutes'] for a in easy) / minutes) if minutes else None,
-        'strength_sessions': sum(a['type'] in STRENGTH_TYPES and a['minutes'] >= min_strength
-                                 for a in activities),
+        'strength_sessions': sum(is_strength(a) for a in activities),
     }
 
 
@@ -299,7 +319,8 @@ def months(db: sqlite3.Connection, last: Optional[int] = None) -> List[Dict[str,
     return out
 
 
-def _block(db: sqlite3.Connection, race: Dict, upto_weeks_out: int = 1) -> Dict[str, Any]:
+def _block(db: sqlite3.Connection, race: Dict, upto_weeks_out: int = 1,
+           races: Optional[List[Dict]] = None) -> Dict[str, Any]:
     """Weeks from BLOCK_WEEKS-1 out to `upto_weeks_out` out. Race week itself is left out."""
     race_day = date.fromisoformat(race['race_date'])
     race_week = monday(race_day)
@@ -312,6 +333,7 @@ def _block(db: sqlite3.Connection, race: Dict, upto_weeks_out: int = 1) -> Dict[
         weekly.append(summarise([x for x in acts if a.isoformat() <= x['day'] <= b.isoformat()]))
     last_day = first + timedelta(weeks=count) - timedelta(days=1)
     runs = [x for x in acts if is_run(x) and x['day'] <= last_day.isoformat()]
+    training = [r for r in runs if r['km'] < MARATHON_KM and not is_hike(r)]    # an earlier marathon is not a long run
     covered = sum(w['runs'] > 0 for w in weekly)
     fit = fitness(load(db, end=last_day), last_day)
     return {
@@ -320,12 +342,24 @@ def _block(db: sqlite3.Connection, race: Dict, upto_weeks_out: int = 1) -> Dict[
         'weeks': count, 'weeks_with_runs': covered,
         'average_week_km': round(statistics.mean(w['km'] for w in weekly), 1) if weekly else None,
         'peak_week_km': max((w['km'] for w in weekly), default=None),
-        'longest_run_km': max((w['longest_km'] for w in weekly), default=None),
-        'runs_30k_plus': sum(r['km'] >= 29.95 for r in runs),
+        'longest_run_km': round(max((r['km'] for r in training), default=0), 1),
+        'runs_28k_plus': sum(r['km'] >= 27.95 for r in training),
+        'run_days_per_week': round(len({r['day'] for r in runs}) / count, 1) if count else None,
         'strength_sessions': sum(w['strength_sessions'] for w in weekly),
+        'strength_per_week': round(sum(w['strength_sessions'] for w in weekly) / count, 1) if count else None,
+        'best_half_before': best_half(races or [], race_day),
         'fitness_ctl': fit and fit['fitness_ctl'],
         'weekly_km': [w['km'] for w in weekly],
+        'weekly_longest_km': [w['longest_km'] for w in weekly],
     }
+
+
+def best_half(races: List[Dict], before: date) -> Optional[str]:
+    """Fastest half marathon race in the year before `before`."""
+    since = (before - timedelta(weeks=52)).isoformat()
+    found = [r for r in races if 21 <= float(r.get('distance_km') or 0) <= 21.2 and r.get('status') == 'completed'
+             and r.get('finish_seconds') and since <= r['race_date'] < before.isoformat()]
+    return min(found, key=lambda r: r['finish_seconds'])['finish_time'] if found else None
 
 
 def marathons(races: List[Dict]) -> List[Dict]:
@@ -335,7 +369,7 @@ def marathons(races: List[Dict]) -> List[Dict]:
 
 def blocks(db: sqlite3.Connection, races: List[Dict], today: Optional[date] = None) -> List[Dict[str, Any]]:
     today = today or date.today()
-    out = [_block(db, r) for r in marathons(races) if r['race_date'] < today.isoformat()]
+    out = [_block(db, r, races=races) for r in marathons(races) if r['race_date'] < today.isoformat()]
     return [b for b in out if b['weeks_with_runs']]
 
 
@@ -359,7 +393,7 @@ def compare(db: sqlite3.Connection, races: List[Dict], today: Optional[date] = N
     upto = max(1, (race_week - through).days // 7 + 1)
     past = [_block(db, r, upto) for r in marathons(races) if r['race_date'] < start.isoformat()]
     return {'status': 'in block', 'weeks_completed': BLOCK_WEEKS - upto,
-            'current': _block(db, race, upto), 'previous': [b for b in past if b['weeks_with_runs']]}
+            'current': _block(db, race, upto, races), 'previous': [b for b in past if b['weeks_with_runs']]}
 
 
 def sessions(db: sqlite3.Connection, kind: Optional[str] = None, last: Optional[int] = None) -> List[Dict[str, Any]]:

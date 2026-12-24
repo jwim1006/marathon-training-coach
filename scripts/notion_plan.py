@@ -8,7 +8,7 @@ Usage:
   python3 scripts/notion_plan.py month-review --text "..." [--month YYYY-MM]
   python3 scripts/notion_plan.py checkpoint --name "..." --status Passed|Missed|Moved --result "..." [--date YYYY-MM-DD]
   python3 scripts/notion_plan.py set-week --week YYYY-MM-DD [--target "..."] [--long-run "..."] [--focus "..."]
-  python3 scripts/notion_plan.py publish-history [--all]   recent months (or every month) and past marathon blocks
+  python3 scripts/notion_plan.py publish-history [--all]   recent months (or every month), marathon blocks and their pages
 
 Setup, run once by hand:
   python3 scripts/notion_plan.py setup --seed FILE [--apply]
@@ -78,7 +78,14 @@ def review(week: date, pain: str, text: str) -> Dict[str, Any]:
               'Easy run HR': n['easy_run_hr'], 'Strength sessions': n['strength_sessions'],
               'Pain': pain, 'Review': text}
     done = plan_store.store().upsert('Weeks', week_title(start), values)
-    return {'saved': f'week {start}', 'row': done, 'numbers': n}
+    out = {'saved': f'week {start}', 'row': done, 'numbers': n}
+    import marathon_pages
+    try:
+        out['pages_refreshed'] = marathon_pages.publish(db, plan_store.store(), plan_store.load_races(),
+                                                        current_only=True)
+    except NotionError as e:
+        out['pages_error'] = str(e)     # the review itself is saved
+    return out
 
 
 def month_values(m: Dict) -> Dict[str, Any]:
@@ -104,15 +111,18 @@ def publish_history(every_month: bool = False) -> Dict[str, Any]:
     months = history.months(db, None if every_month else 3)
     for m in months:
         store.upsert('Months', m['month'], month_values(m))
-    blocks = history.blocks(db, plan_store.load_races())
+    races = plan_store.load_races()
+    blocks = history.blocks(db, races)
     for b in blocks:
         store.upsert('Training blocks', b['race'], {
             'Race date': b['race_date'], 'Finish': b['finish_time'], 'Average week km': b['average_week_km'],
             'Peak week km': b['peak_week_km'], 'Longest run km': b['longest_run_km'],
-            'Runs 30 km+': b['runs_30k_plus'], 'Strength sessions': b['strength_sessions'],
+            'Runs 28 km+': b['runs_28k_plus'], 'Strength sessions': b['strength_sessions'],
             'Fitness (CTL)': b['fitness_ctl'], 'Weeks with data': b['weeks_with_runs'],
             'Weekly km': ', '.join(f'{k:g}' for k in b['weekly_km'])})
-    return {'months': len(months), 'training_blocks': [b['race'] for b in blocks]}
+    import marathon_pages
+    return {'months': len(months), 'training_blocks': [b['race'] for b in blocks],
+            'pages': marathon_pages.publish(db, store, races)}
 
 
 def checkpoint(name: str, status: str, result: str, when: str = None) -> Dict[str, Any]:
@@ -150,7 +160,7 @@ def setup(seed_file: str, apply: bool) -> Dict[str, Any]:
             raise NotionError(f'Seed has unknown {table} columns: {sorted(unknown)}')
     existing = store.discover()
     plan = {'already_there': sorted(existing),
-            'to_create': [n for n in [plan_store.PLAN_PAGE, *plan_store.SCHEMAS] if n not in existing],
+            'to_create': [n for n in [n for _, _, names in plan_store.LAYOUT for n in names] if n not in existing],
             'seed_rows': {t: len(items) for t, items in rows.items()}}
     if not apply:
         return {'dry_run': True, **plan}

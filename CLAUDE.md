@@ -40,6 +40,7 @@ Run from the repo root with `python3` (the `.venv` interpreter locally).
 | This week, races, checkpoints (`--full`: plan text) | `scripts/notion_plan.py show` |
 | Save a review or checkpoint result, change a week | `scripts/notion_plan.py review\|month-review\|checkpoint\|set-week` |
 | Long-term history, fitness/fatigue, past blocks | `scripts/history.py week\|months\|blocks\|compare` |
+| Rebuild the marathon pages in Notion (weekly reviews refresh the current one) | `scripts/notion_plan.py publish-history` |
 | Past races, long runs and workouts, lap by lap | `scripts/history.py sessions [--kind long_run\|long_reps\|km_reps\|short_reps\|tempo\|race]`, then `--id ID` |
 | Race readiness, strengths/limiters | `scripts/marathon_status.py --json` |
 | Objective workout breakdown | `scripts/workout_analysis.py [--activity-id ID \| --type long_run\|intervals]` |
