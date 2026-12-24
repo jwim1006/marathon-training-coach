@@ -320,6 +320,81 @@ class HistoryTests(Isolated):
         self.assertEqual(client.asked, [0, 100, 100, 200])
         self.assertEqual(history.status(db)["sources"][0]["activities"], 250)
 
+    LAPS = [{"distance": 1000, "moving_time": 240, "elapsed_time": 250, "average_heartrate": 170, "max_heartrate": 180}]
+
+    def test_sync_without_the_extra_fields_does_not_blank_them(self):
+        db = history.connect()
+        run = activity(1, "2030-07-06T07:00:00Z")
+        history.upsert(db, "garmin", [{**run, "elapsed_time": 3660, "max_heartrate": 181, "event": "race"}])
+        history.upsert(db, "garmin", [run])
+        self.assertEqual(tuple(db.execute("SELECT elapsed_minutes, max_hr, event FROM activity_extras").fetchone()),
+                         (61, 181, "race"))
+
+    def test_lap_import_respects_the_limit_stops_on_error_and_resumes(self):
+        db = history.connect()
+        history.upsert(db, "garmin", [activity(i, f"2030-07-0{i}T07:00:00Z") for i in range(1, 5)])
+        history.queue_sessions(db, [{"id": i, "kind": "race"} for i in range(1, 5)])
+
+        class Client:
+            fail, asked = None, []
+
+            def get_activity_splits(self, i):
+                self.asked.append(i)
+                if i == self.fail:
+                    raise RuntimeError("429")
+                return {"lapDTOs": [{}] if i != "4" else []}
+
+        client, convert = Client(), lambda lap: self.LAPS[0]
+        self.assertEqual(history.import_laps(db, client, convert, 1, pause=0)["still_queued"], 3)
+        client.fail = "2"
+        stopped = history.import_laps(db, client, convert, 9, pause=0)
+        self.assertEqual((stopped["status"], stopped["still_queued"]), ("stopped", 3))
+        client.fail = None
+        self.assertEqual(history.import_laps(db, client, convert, 9, pause=0)["still_queued"], 0)
+        history.import_laps(db, client, convert, 9, pause=0)
+        self.assertEqual(client.asked, ["1", "2", "2", "3", "4"])       # nothing stored is asked for again
+
+    def test_bad_session_list_queues_nothing(self):
+        db = history.connect()
+        history.upsert(db, "garmin", [activity(1, "2030-07-01T07:00:00Z")])
+        for bad in ({"id": 99, "kind": "race"}, {"id": 1, "kind": "nonsense"}):
+            with self.assertRaises(ValueError):
+                history.queue_sessions(db, [{"id": 1, "kind": "race"}, bad])
+        self.assertEqual(history.status(db)["laps_still_queued"], 0)
+
+    def test_analysed_runs_are_folded_in_and_the_chosen_kind_is_kept(self):
+        run = activity(1, "2030-07-01T07:00:00Z", 30, 150)
+        copy = activity(2, "2030-07-01T07:01:00Z", 30, 150)
+        self.write("activities_cache_garmin.json", [run])
+        self.write("activities_cache.json", [copy])
+        self.write("activity_details_cache_garmin.json", {"1": {**run, "laps": self.LAPS * 30}})
+        self.write("activity_details_cache.json", {"2": {**copy, "laps": self.LAPS * 30}})
+        db = history.connect()
+        history.sync_caches(db)
+        shown = history.sessions(db)
+        self.assertEqual([(s["source"], s["kind"], s["laps"], s["pace"]) for s in shown], [("garmin", "long_run", 30, "5:00")])
+        self.assertEqual(history.session_laps(db, "1")["laps"][0]["pace"], "4:00")
+        history.queue_sessions(db, [{"id": 1, "kind": "race"}])
+        history.sync_caches(db)
+        self.assertEqual([len(history.sessions(db, k)) for k in ("race", "long_run")], [1, 0])
+
+    def test_session_kinds(self):
+        def reps(n, metres, pace=240):
+            rest = {"distance": 200, "moving_time": 90, "average_heartrate": 120}
+            rep = {"distance": metres, "moving_time": metres / 1000 * pace, "average_heartrate": utils.VT1_HR + 10}
+            return [x for _ in range(n) for x in (rep, rest)]
+        for laps, km, kind in ((reps(12, 400), 7, "short_reps"), (reps(6, 1000), 8, "km_reps"),
+                               (reps(3, 4000), 13, "long_reps"), (reps(1, 8000), 9, "tempo")):
+            self.assertEqual(history.session_kind(laps, km), kind)
+        self.assertEqual(history.session_kind([], 10, "race"), "race")
+
+    def test_garmin_payload_keeps_elapsed_time_max_hr_and_event(self):
+        from garmin_fetcher import GarminProvider
+        got = GarminProvider._convert_activity({"activityId": 1, "elapsedDuration": 100.5, "maxHR": 188.0,
+                                                "eventType": {"typeKey": "race"}})
+        self.assertEqual((got["elapsed_time"], got["max_heartrate"], got["event"]), (100.5, 188, "race"))
+        self.assertEqual(GarminProvider._convert_activity({"activityId": 1})["event"], "")
+
     def test_weekly_review_saves_numbers_and_republishing_keeps_words(self):
         self.write("activities_cache_garmin.json", [activity(1, "2026-07-06T07:00:00Z", 12, 72, 139)])
         notion_plan.setup(self.seed(Weeks=[{"Week": "2026-07-06", "Start": "2026-07-06", "Target km": "50"}]), True)

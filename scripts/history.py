@@ -12,8 +12,11 @@ Usage:
   python3 scripts/history.py months [--last N]           month by month
   python3 scripts/history.py blocks                      the 16 weeks before each marathon
   python3 scripts/history.py compare                     this block vs the same point in past ones
+  python3 scripts/history.py sessions [--kind K] [--last N]   races, long runs and workouts with laps
+  python3 scripts/history.py sessions --id ID            every lap of one of them
   python3 scripts/history.py import --count              how much Garmin holds (two or three requests)
   python3 scripts/history.py import --run                one-off import; safe to stop and rerun
+  python3 scripts/history.py import --laps FILE --max N  one-off laps for listed sessions, one request each
 
 All dates are local training days. Strava's start_date is UTC while the Garmin fetcher stores
 local time under the same key, so Strava rows use start_date_local.
@@ -45,6 +48,8 @@ MARATHON_KM = 42.0
 SAME_START_SECONDS = 5 * 60      # two sources recording one activity
 PAGE_SIZE = 100
 PAGE_PAUSE_SECONDS = 5
+LAP_PAUSE_SECONDS = 10
+KINDS = ('race', 'long_run', 'long_reps', 'km_reps', 'short_reps', 'tempo', 'easy')
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS activities (
@@ -52,6 +57,16 @@ CREATE TABLE IF NOT EXISTS activities (
     type TEXT NOT NULL, name TEXT, km REAL NOT NULL, minutes REAL NOT NULL, hr INTEGER,
     PRIMARY KEY (source, id));
 CREATE INDEX IF NOT EXISTS activities_day ON activities(day);
+CREATE TABLE IF NOT EXISTS activity_extras (
+    source TEXT NOT NULL, id TEXT NOT NULL, elapsed_minutes REAL, max_hr INTEGER, event TEXT,
+    PRIMARY KEY (source, id));
+CREATE TABLE IF NOT EXISTS key_sessions (
+    source TEXT NOT NULL, id TEXT NOT NULL, kind TEXT NOT NULL, fetched_at TEXT,
+    PRIMARY KEY (source, id));
+CREATE TABLE IF NOT EXISTS laps (
+    source TEXT NOT NULL, activity_id TEXT NOT NULL, lap INTEGER NOT NULL, km REAL NOT NULL,
+    seconds REAL NOT NULL, elapsed_seconds REAL, hr INTEGER, max_hr INTEGER,
+    PRIMARY KEY (source, activity_id, lap));
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 
@@ -88,10 +103,55 @@ def _row(source: str, a: Dict[str, Any]) -> Optional[tuple]:
 
 
 def upsert(db: sqlite3.Connection, source: str, activities: Iterable[Dict[str, Any]]) -> int:
-    rows = [r for r in (_row(source, a) for a in activities if isinstance(a, dict)) if r]
+    activities = [a for a in activities if isinstance(a, dict)]
+    rows = [r for r in (_row(source, a) for a in activities) if r]
+    # Kept apart from activities, so a sync that lacks these fields cannot blank them.
+    extras = [(source, str(a['id']), float(a.get('elapsed_time') or 0) / 60 or None,
+               _bpm(a.get('max_heartrate')), a.get('event') or None)
+              for a in activities if a.get('id')]
     with db:
         db.executemany('INSERT OR REPLACE INTO activities VALUES (?,?,?,?,?,?,?,?,?)', rows)
+        db.executemany('INSERT OR REPLACE INTO activity_extras VALUES (?,?,?,?,?)',
+                       [e for e in extras if any(e[2:])])
     return len(rows)
+
+
+def _bpm(value: Any) -> Optional[int]:
+    return int(round(float(value or 0))) or None
+
+
+def session_kind(laps: List[Dict[str, Any]], km: float, event: str = '') -> str:
+    """Sort a session by its laps, reusing the coach's workout detection."""
+    if event == 'race':
+        return 'race'
+    from workout_analysis import analyze_intervals, classify_structure
+    kind = classify_structure(laps, km)
+    if kind == 'intervals':
+        reps = [r['distance_m'] for r in analyze_intervals(laps)['reps']]
+        if not reps:
+            return 'km_reps'
+        size = statistics.median(reps)
+        return 'short_reps' if size < 900 else 'km_reps' if size < 2500 else 'long_reps'
+    if kind == 'tempo':
+        hard = [l for l in laps if (l.get('distance') or 0) >= 2500
+                and (l.get('average_heartrate') or 0) >= VT1_HR]
+        return 'long_reps' if len(hard) >= 3 else 'tempo'
+    return kind
+
+
+def save_laps(db: sqlite3.Connection, source: str, activity_id: Any, laps: List[Dict[str, Any]],
+              kind: str) -> None:
+    """Store a session's laps. A kind chosen earlier is kept."""
+    key = str(activity_id)
+    with db:
+        db.execute('DELETE FROM laps WHERE source=? AND activity_id=?', (source, key))
+        db.executemany('INSERT INTO laps VALUES (?,?,?,?,?,?,?,?)', [
+            (source, key, i, float(l.get('distance') or 0) / 1000, float(l.get('moving_time') or 0),
+             float(l.get('elapsed_time') or 0) or None, _bpm(l.get('average_heartrate')),
+             _bpm(l.get('max_heartrate'))) for i, l in enumerate(laps, 1)])
+        db.execute('INSERT INTO key_sessions VALUES (?,?,?,?) '
+                   'ON CONFLICT(source, id) DO UPDATE SET fetched_at=excluded.fetched_at',
+                   (source, key, kind, date.today().isoformat()))
 
 
 def sync_caches(db: sqlite3.Connection) -> None:
@@ -104,6 +164,19 @@ def sync_caches(db: sqlite3.Connection) -> None:
             continue
         if isinstance(data, list):
             upsert(db, source, data)
+    stored = {(r['source'], r['id']) for r in db.execute(
+        'SELECT source, id FROM key_sessions WHERE fetched_at IS NOT NULL')}
+    for source, name in (('strava', 'activity_details_cache.json'), ('garmin', 'activity_details_cache_garmin.json')):
+        try:
+            with open(os.path.join(CONFIG_DIR, name), encoding='utf-8') as f:
+                data = json.load(f)
+        except (OSError, json.JSONDecodeError):
+            continue
+        for key, a in (data.items() if isinstance(data, dict) else ()):
+            laps = a.get('laps') if isinstance(a, dict) else None
+            if laps and a.get('type') in RUN_TYPES and (source, key) not in stored:
+                save_laps(db, source, key, laps,
+                          session_kind(laps, float(a.get('distance') or 0) / 1000, a.get('event') or ''))
 
 
 def load(db: sqlite3.Connection, start: Optional[date] = None, end: Optional[date] = None) -> List[Dict]:
@@ -283,6 +356,44 @@ def compare(db: sqlite3.Connection, races: List[Dict], today: Optional[date] = N
             'current': _block(db, race, upto), 'previous': [b for b in past if b['weeks_with_runs']]}
 
 
+def sessions(db: sqlite3.Connection, kind: Optional[str] = None, last: Optional[int] = None) -> List[Dict[str, Any]]:
+    """Sessions with stored laps, newest first. Easy runs only when asked for by kind."""
+    rows = [dict(r) for r in db.execute(
+        'SELECT k.source, k.id, a.start, a.day, k.kind, a.name, a.km, a.minutes, a.hr, x.max_hr, x.elapsed_minutes, '
+        '(SELECT COUNT(*) FROM laps l WHERE l.source=k.source AND l.activity_id=k.id) AS laps '
+        'FROM key_sessions k JOIN activities a ON a.source=k.source AND a.id=k.id '
+        'LEFT JOIN activity_extras x ON x.source=k.source AND x.id=k.id '
+        'WHERE k.fetched_at IS NOT NULL ORDER BY a.start DESC')]
+    garmin = [datetime.fromisoformat(r['start']) for r in rows if r['source'] == 'garmin']
+    out = []
+    for r in rows:
+        at = datetime.fromisoformat(r.pop('start'))
+        if r['source'] == 'strava' and any(abs((at - g).total_seconds()) <= SAME_START_SECONDS for g in garmin):
+            continue
+        if r['kind'] != kind and (kind or r['kind'] == 'easy'):
+            continue
+        out.append({**r, 'km': round(r['km'], 2), 'minutes': round(r['minutes'], 1),
+                    'elapsed_minutes': r['elapsed_minutes'] and round(r['elapsed_minutes'], 1),
+                    'pace': _pace(r['km'], r['minutes'] * 60)})
+    return out[:last] if last else out
+
+
+def _pace(km: float, seconds: float) -> Optional[str]:
+    if km <= 0 or seconds <= 0:
+        return None
+    return '%d:%02d' % divmod(round(seconds / km), 60)
+
+
+def session_laps(db: sqlite3.Connection, activity_id: str) -> Dict[str, Any]:
+    rows = db.execute('SELECT * FROM laps WHERE activity_id=? ORDER BY source, lap', (activity_id,)).fetchall()
+    if not rows:
+        return {'error': f'no laps stored for {activity_id}'}
+    return {'id': activity_id, 'laps': [
+        {'lap': r['lap'], 'km': round(r['km'], 2), 'seconds': round(r['seconds']),
+         'elapsed_seconds': r['elapsed_seconds'] and round(r['elapsed_seconds']),
+         'pace': _pace(r['km'], r['seconds']), 'hr': r['hr'], 'max_hr': r['max_hr']} for r in rows]}
+
+
 # ============================================================================
 # GARMIN IMPORT (one-off)
 # ============================================================================
@@ -327,10 +438,50 @@ def import_garmin(db: sqlite3.Connection, client: Any, convert: Any,
     return {'status': 'stopped', 'reason': 'page limit', 'saved_this_run': saved, 'next_offset': offset}
 
 
+def queue_sessions(db: sqlite3.Connection, wanted: List[Dict[str, Any]]) -> None:
+    """Line up Garmin sessions for lap fetching. All or nothing, so a bad list changes nothing."""
+    for w in wanted:
+        if w.get('kind') not in KINDS:
+            raise ValueError(f"unknown kind {w.get('kind')!r}")
+        if not db.execute("SELECT 1 FROM activities WHERE source='garmin' AND id=?", (str(w['id']),)).fetchone():
+            raise ValueError(f"no Garmin activity {w['id']}")
+    with db:
+        db.executemany("INSERT INTO key_sessions VALUES ('garmin',?,?,NULL) "
+                       'ON CONFLICT(source, id) DO UPDATE SET kind=excluded.kind',
+                       [(str(w['id']), w['kind']) for w in wanted])
+
+
+def import_laps(db: sqlite3.Connection, client: Any, convert: Any, limit: int,
+                pause: float = LAP_PAUSE_SECONDS) -> Dict[str, Any]:
+    """Fetch laps for queued sessions, one request each, stopping at the first error."""
+    pending = [(r['id'], r['kind']) for r in db.execute(
+        "SELECT id, kind FROM key_sessions WHERE source='garmin' AND fetched_at IS NULL ORDER BY rowid")]
+    done = 0
+    for activity_id, kind in pending[:limit]:
+        if done:
+            time.sleep(pause)
+        reason = None
+        try:
+            raw = client.get_activity_splits(activity_id)
+        except Exception as e:
+            reason = type(e).__name__
+        if reason is None and not isinstance(raw, dict):
+            reason = 'unexpected response'
+        if reason:
+            return {'status': 'stopped', 'reason': reason, 'activity_id': activity_id, 'saved_this_run': done,
+                    'still_queued': len(pending) - done}
+        laps = raw.get('lapDTOs') or raw.get('laps') or []
+        save_laps(db, 'garmin', activity_id, [convert(l) for l in laps if isinstance(l, dict)], kind)
+        done += 1
+    return {'status': 'complete', 'saved_this_run': done, 'still_queued': len(pending) - done}
+
+
 def status(db: sqlite3.Connection) -> Dict[str, Any]:
     sources = [dict(r) for r in db.execute(
         'SELECT source, COUNT(*) AS activities, MIN(day) AS first, MAX(day) AS last FROM activities GROUP BY source')]
     return {'sources': sources, 'after_removing_duplicates': len(load(db)),
+            'sessions_with_laps': len(sessions(db)),
+            'laps_still_queued': db.execute('SELECT COUNT(*) FROM key_sessions WHERE fetched_at IS NULL').fetchone()[0],
             'garmin_import_done': _meta(db, 'garmin_import_done')}
 
 
@@ -348,11 +499,19 @@ def main() -> int:
     p.add_argument('--last', type=int, default=6)
     sub.add_parser('blocks')
     sub.add_parser('compare')
+    p = sub.add_parser('sessions')
+    p.add_argument('--kind', choices=KINDS)
+    p.add_argument('--last', type=int, default=20)
+    p.add_argument('--id', help='show every lap of this session')
     p = sub.add_parser('import')
     mode = p.add_mutually_exclusive_group(required=True)
     mode.add_argument('--count', action='store_true', help='only ask Garmin how many activities there are')
     mode.add_argument('--run', action='store_true')
+    mode.add_argument('--laps', metavar='FILE', help='JSON list of {"id", "kind"} to fetch laps for')
+    p.add_argument('--max', type=int, help='most lap requests to make in this run (required with --laps)')
     args = parser.parse_args()
+    if args.command == 'import' and args.laps and not (args.max and args.max > 0):
+        parser.error('--laps needs --max')
 
     db = connect()
     sync_caches(db)
@@ -366,16 +525,24 @@ def main() -> int:
         result = blocks(db, load_marathons())
     elif args.command == 'compare':
         result = compare(db, load_marathons())
+    elif args.command == 'sessions':
+        result = session_laps(db, args.id) if args.id else sessions(db, args.kind, args.last)
     else:
+        if args.laps:       # check the list before contacting Garmin
+            with open(args.laps, encoding='utf-8') as f:
+                queue_sessions(db, json.load(f))
         from garmin_fetcher import GarminProvider
         garmin = GarminProvider(logger)
         if not garmin.authenticate():
             print(json.dumps({'error': 'Garmin login failed. Run garmin_login.py, then try again.'}))
             return 1
+        garmin.client.retry_attempts = 0    # the library retries server errors by default
         if args.count:
             total = garmin.client.count_activities()
             result = {'activities_on_garmin': total, 'pages_needed': total // PAGE_SIZE + 1,
                       'pause_between_pages_seconds': PAGE_PAUSE_SECONDS}
+        elif args.laps:
+            result = import_laps(db, garmin.client, garmin._convert_lap, args.max)
         else:
             result = import_garmin(db, garmin.client, garmin._convert_activity)
     print(json.dumps(result, indent=2, ensure_ascii=False))

@@ -118,6 +118,9 @@ docker compose exec coach python3 scripts/history.py import --run     # 100 per 
 docker compose exec coach python3 scripts/notion_plan.py publish-history --all
 ```
 
+Key sessions also have laps with heart rate: `history.py sessions`. Runs the coach analyses are added by themselves;
+older ones were fetched once with `import --laps <file> --max <n>` (one request each, 10 seconds apart).
+
 The import stops at the first error and keeps what it has. Wait a few hours, then run it again to resume.
 
 ## Garmin login
