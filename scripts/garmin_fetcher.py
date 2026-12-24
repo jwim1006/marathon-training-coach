@@ -35,7 +35,12 @@ SPORT_MAP = {
     **{k: 'Run' for k in RUNNING_TYPE_KEYS},
     'cycling': 'Ride',
     'mountain_biking': 'Ride',
+    'road_biking': 'Ride',
+    'indoor_cycling': 'Ride',
+    'virtual_ride': 'Ride',
     'swimming': 'Swim',
+    'lap_swimming': 'Swim',
+    'open_water_swimming': 'Swim',
     'hiking': 'Hike',
     'walking': 'Walk',
     'strength_training': 'WeightTraining',
@@ -218,6 +223,9 @@ class GarminProvider(ActivityProvider):
             'distance': float(cls._field(a, 'distance', 0) or 0),   # meters
             'moving_time': float(moving),                           # seconds
             'average_heartrate': int(round(avg_hr)) if avg_hr else 0,
+            'elapsed_time': float(cls._field(a, 'elapsedDuration', 0) or 0),
+            'max_heartrate': int(round(cls._field(a, 'maxHR', 0) or 0)),
+            'event': (a.get('eventType') or a.get('eventTypeDTO') or {}).get('typeKey') or '',
         }
 
     @staticmethod
@@ -228,6 +236,7 @@ class GarminProvider(ActivityProvider):
         return {
             'distance': float(lap.get('distance') or 0),                               # meters
             'moving_time': float(lap.get('movingDuration') or lap.get('duration') or 0),  # seconds
+            'elapsed_time': float(lap.get('elapsedDuration') or lap.get('duration') or 0),
             'average_heartrate': int(round(avg_hr)) if avg_hr else 0,
             'max_heartrate': int(round(max_hr)) if max_hr else 0,
             'average_speed': float(lap.get('avgSpeed') or lap.get('averageSpeed') or 0),  # m/s

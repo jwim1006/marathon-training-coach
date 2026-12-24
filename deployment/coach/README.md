@@ -119,6 +119,12 @@ docker compose exec coach python3 scripts/history.py import --run     # 100 per 
 docker compose exec coach python3 scripts/notion_plan.py publish-history --all
 ```
 
+`publish-history` also builds a page per marathon (the body of its Training blocks row) and the Marathon comparison
+page. It rebuilds everything above a page's Notes heading and keeps everything from that heading down.
+
+Key sessions also have laps with heart rate: `history.py sessions`. Runs the coach analyses are added by themselves;
+older ones were fetched once with `import --laps <file> --max <n>` (one request each, 10 seconds apart).
+
 The import stops at the first error and keeps what it has. Wait a few hours, then run it again to resume.
 
 ## Garmin login
