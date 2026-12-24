@@ -26,7 +26,7 @@ import sys
 import json
 import argparse
 from datetime import datetime, timezone
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 from utils import CONFIG_DIR, WORKOUT_NOTES_FILE, setup_logging
 
@@ -50,13 +50,13 @@ def save_notes(notes: List[Dict]):
     os.chmod(WORKOUT_NOTES_FILE, 0o600)
 
 
-def add_note(date: str, workout_type: str, feel: int, summary: str,
+def add_note(date: str, workout_type: str, feel: Optional[int], summary: str,
              notes: str = "") -> Dict:
     """Add a workout note. Returns the saved entry."""
     entry = {
         'date': date,
         'type': workout_type,
-        'feel': max(1, min(10, feel)),  # RPE 1-10
+        **({} if feel is None else {'feel': max(1, min(10, feel))}),
         'summary': summary,
         'notes': notes,
         'saved_at': datetime.now(timezone.utc).isoformat(),
@@ -145,7 +145,7 @@ def main() -> int:
     add_parser = sub.add_parser('add', help='Save a workout note')
     add_parser.add_argument('--date', required=True, help='Workout date (YYYY-MM-DD)')
     add_parser.add_argument('--type', required=True, help='Workout type (e.g., long run, tempo, easy)')
-    add_parser.add_argument('--feel', type=int, required=True, help='How it felt (1-10, where 10=amazing)')
+    add_parser.add_argument('--feel', type=int, help='How it felt (1-10, where 10=amazing); leave out if unknown')
     add_parser.add_argument('--summary', required=True, help='Brief summary of the workout')
     add_parser.add_argument('--notes', default='', help='Additional notes (challenges, observations)')
 

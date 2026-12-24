@@ -185,7 +185,7 @@ Your interpretation should combine:
 Example: HR drift +8 bpm on a peak-phase 6x1km at threshold is *expected and fine*. The same drift on a base-phase easy progression is *a red flag*. The assessment bullet can't tell the difference — you can.
 
 **B) Collect subjective feedback** (keep this short — 2-3 questions, max 5 turns):
-- Overall feel (1-10)
+- Overall feel (1-10), only if `athlete_scores` from `workout_analysis.py` is empty
 - Anything that surprised you (good or bad)
 - Fueling / sleep / stress if relevant
 

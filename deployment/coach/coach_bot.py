@@ -7,7 +7,7 @@ One process, standard library only:
     by running `claude -p` in this repo, resuming one ongoing conversation;
   * runs the scheduled daily check, weekly review and monthly comparison in that
     same conversation, so replying to an alert continues the thread;
-  * notices newly synced runs and asks how they felt.
+  * notices newly synced runs and comments on the key sessions.
 
 Messages from any other chat are ignored. Claude runs in dontAsk mode with a
 fixed tool allowlist: it can run the coach scripts, read files and edit the
@@ -152,11 +152,15 @@ JOBS = {
 RUN_PROMPT = (
     "[Automatic: new run synced from Garmin]\n"
     "{runs}\n"
-    "These may be parts of one session. First check today's conversation and `python3 scripts/workout_notes.py "
-    f"list --last 5`: if the athlete has already told you how this session felt, reply with exactly {SKIP}. Otherwise "
-    "run `python3 scripts/workout_analysis.py --activity-id ID` for the main part and send at most 5 short "
-    "lines: what the session was, the one thing that stands out, then ask how it felt from 1 to 10 and whether anything "
-    "hurt. For an easy run keep it to 2 lines. Log the note once they answer."
+    "These may be parts of one session. Run `python3 scripts/workout_analysis.py --activity-id ID` for each and "
+    "`python3 scripts/workout_notes.py list --last 5`. `athlete_scores` is the feel and effort the athlete gave "
+    "on the watch: never ask for a score, and carry on without one if it is empty.\n"
+    f"- Already discussed or logged (a PLANNED note doesn't count): reply with exactly {SKIP}.\n"
+    f"- Easy run: reply with exactly {SKIP}, unless feel is Weak or Very weak; then send 1 or 2 lines.\n"
+    "- Key session (intervals, tempo, long run or race): judge the raw laps, not averages. Send a short "
+    "breakdown per rep or block, then the scores, and say so if it felt harder than the numbers suggest. Log it "
+    "once with `workout_notes.py add`, passing feel_for_notes as --feel and putting effort in --notes. If this "
+    "key session and the one before it both have feel 4 or lower, say the plan's stop-and-reassess rule applies."
 )
 
 LOGIN_ALERT = (

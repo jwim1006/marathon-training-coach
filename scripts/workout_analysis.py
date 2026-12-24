@@ -31,6 +31,7 @@ from utils import (
 logger = setup_logging('workout_analysis', os.path.join(CONFIG_DIR, 'workout_analysis.log'))
 
 # Thresholds for structure detection
+FEEL_LABELS = ('Very weak', 'Weak', 'Normal', 'Strong', 'Very strong')
 INTERVAL_MIN_REPS = 3       # need at least 3 work laps to call it intervals
 INTERVAL_MAX_LAP_M = 2500   # work laps longer than this probably aren't intervals
 LONG_RUN_MIN_KM = 15
@@ -398,6 +399,17 @@ def build_assessment(structure: str, analysis: Dict) -> List[str]:
     return notes
 
 
+def athlete_scores(detail: Dict) -> Dict:
+    """How the athlete rated the session on the watch. Values are None when it was not scored."""
+    feel = detail.get('feel')
+    step = None if feel is None else max(0, min(4, round(feel / 25)))
+    return {
+        'feel': None if step is None else FEEL_LABELS[step],
+        'feel_for_notes': None if step is None else 2 * (step + 1),   # workout_notes.py --feel (1-10)
+        'effort_out_of_10': detail.get('effort'),
+    }
+
+
 def analyze_activity(detail: Dict) -> Dict:
     laps = detail.get('laps') or []
     total_km = safe_float(detail.get('distance'), 0) / 1000.0
@@ -428,6 +440,7 @@ def analyze_activity(detail: Dict) -> Dict:
         'distance_km': round(total_km, 2),
         'duration_min': round(total_time_s / 60.0, 1),
         'avg_hr': safe_int(detail.get('average_heartrate'), 0),
+        'athlete_scores': athlete_scores(detail),
         'detected_structure': structure,
         'analysis': analysis,
         'assessment': build_assessment(structure, analysis),
