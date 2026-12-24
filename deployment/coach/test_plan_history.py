@@ -3,6 +3,7 @@ from datetime import date, datetime, timedelta, timezone
 import email.message
 import io
 import json
+import logging
 import os
 from pathlib import Path
 import sys
@@ -14,11 +15,14 @@ import urllib.error
 os.environ.setdefault("XDG_CONFIG_HOME", tempfile.mkdtemp())
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 import coach_bot
+import garmin_fetcher
 import history
 import notion_api
 import notion_plan
 import plan_store
 import utils
+import workout_analysis
+import workout_notes
 from notion_api import NotionError
 
 PAGE = "0123456789abcdef0123456789abcdef"
@@ -332,11 +336,40 @@ class HistoryTests(Isolated):
         self.assertEqual(plan_store.store().read("Months")[0]["Review"], "Solid")
 
 
+class ScoreTests(unittest.TestCase):
+    def detail(self, **summary):
+        provider = garmin_fetcher.GarminProvider(logging.getLogger("test"))
+        provider._client = mock.Mock(**{
+            "get_activity.return_value": {"activityId": 1, "summaryDTO": {"distance": 5000, **summary}},
+            "get_activity_splits.return_value": {"lapDTOs": []}})
+        return workout_analysis.analyze_activity(provider.fetch_detail(1))["athlete_scores"]
+
+    def test_scores_from_the_watch(self):
+        self.assertEqual(self.detail(directWorkoutFeel=75, directWorkoutRpe=30),
+                         {"feel": "Strong", "feel_for_notes": 8, "effort_out_of_10": 3})
+        self.assertEqual(self.detail(directWorkoutFeel=0, directWorkoutRpe=100),   # 0 is a score, not a gap
+                         {"feel": "Very weak", "feel_for_notes": 2, "effort_out_of_10": 10})
+
+    def test_unscored_run(self):
+        empty = {"feel": None, "feel_for_notes": None, "effort_out_of_10": None}
+        self.assertEqual(self.detail(), empty)
+        self.assertEqual(workout_analysis.athlete_scores({"id": 1}), empty)     # cached before scores were read
+
+    def test_note_without_a_score(self):
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(workout_notes, "WORKOUT_NOTES_FILE", os.path.join(d, "notes.json")):
+            workout_notes.add_note("2030-01-01", "tempo", None, "unscored")
+            for day in ("02", "03", "04", "05"):
+                workout_notes.add_note(f"2030-01-{day}", "tempo", 4, "scored")
+            self.assertEqual([n.get("feel") for n in workout_notes.load_notes()], [None, 4, 4, 4, 4])
+            self.assertEqual(workout_notes.analyze_patterns()["avg_feel"], 4)
+
+
 class NewRunTests(unittest.TestCase):
     NOW = datetime(2026, 12, 24, 9, tzinfo=timezone.utc)
 
     def setUp(self):
-        self.sent, self.prompts, self.reply = [], [], "Nice run. How did it feel, 1 to 10?"
+        self.sent, self.prompts, self.reply = [], [], "Nice reps."
         for name, value in (("send_text", lambda c, t: self.sent.append(t)), ("save_state", lambda s: None),
                             ("ask_claude", self.ask)):
             patch = mock.patch.object(coach_bot, name, value)

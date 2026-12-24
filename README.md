@@ -80,7 +80,7 @@ Everything is saved locally (`~/.config/marathon-training-coach/`) and reused ev
 
 After a run, tell the coach about it — "just did my long run" or "tempo session today, felt rough." The coach will ask follow-up questions:
 
-1. How did the workout feel overall? (1-10)
+1. How did the workout feel overall? (with Garmin, taken from the score you give on the watch)
 2. Key challenges or highlights?
 3. Did you stick to the planned structure?
 4. Energy, hydration, mental focus?
