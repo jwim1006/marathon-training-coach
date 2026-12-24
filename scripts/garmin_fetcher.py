@@ -166,6 +166,10 @@ class GarminProvider(ActivityProvider):
         detail = self._convert_activity(summary)
         detail['laps'] = [self._convert_lap(l) for l in lap_list if isinstance(l, dict)]
         detail['name'] = summary.get('activityName') or detail.get('name') or ''
+        # The athlete's own scores from the watch: feel 0-100, effort 1-10. None when not scored.
+        effort = self._field(summary, 'directWorkoutRpe')
+        detail['feel'] = self._field(summary, 'directWorkoutFeel')
+        detail['effort'] = round(effort / 10) if effort else None
         return detail
 
     # ------------------------------------------------------------------

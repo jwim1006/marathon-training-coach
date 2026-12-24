@@ -60,8 +60,9 @@ Before answering, run `notion_plan.py show`, then read `athlete_context.md` and 
    `workout_notes.py add --date YYYY-MM-DD --type <type> --summary "PLANNED: <details>"` and check the paces
    fit the current training phase.
 2. **Post-workout** ("just did…"): run `workout_analysis.py` for lap/split detail — judge per block, not
-   session averages, and read the warm-up before calling HR "hot". Ask 2–3 quick questions (feel 1–10,
-   surprises, fuelling/sleep), then save one combined note:
+   session averages, and read the warm-up before calling HR "hot". `athlete_scores` holds the feel and
+   effort given on the watch, so never ask for a score. Ask only what the data can't show
+   (surprises, fuelling/sleep), then save one combined note:
    `workout_notes.py add --date … --type … --feel N --summary "PLANNED <X> | ACTUAL <Y> + key metrics" --notes "…"`.
 3. **Before giving training advice:** run `workout_notes.py patterns` and use what it shows. For "how am I
    doing" questions, `history.py compare` sets this block against the same point in past ones.

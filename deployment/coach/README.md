@@ -3,7 +3,8 @@
 One container: `coach_bot.py` long-polls your Telegram bot, answers you by running `claude -p` (Sonnet,
 your Claude subscription) in this repo, and posts the daily check (21:00 UTC), the Sunday review and a
 monthly review (1st) into the same conversation, so you can reply directly. It also looks for new runs every
-hour and asks how they felt (`COACH_ACTIVITY_POLL_MINUTES`, 0 disables). The same `compose.yaml` runs on
+hour (`COACH_ACTIVITY_POLL_MINUTES`, 0 disables). Key sessions get a breakdown with the feel and effort you
+scored on the watch; easy runs stay quiet unless you marked them Weak or Very weak. The same `compose.yaml` runs on
 this PC (Docker Desktop; only while the PC is awake) or on a VPS (24/7).
 
 Telegram commands: `/new` starts a fresh conversation (memory files are kept).
