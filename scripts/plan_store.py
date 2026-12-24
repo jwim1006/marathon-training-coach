@@ -43,6 +43,13 @@ SCHEMAS: Dict[str, Dict[str, str]] = {
 OPTIONS = {'Races': ['Planned', 'Completed', 'Cancelled'],
            'Checkpoints': ['Planned', 'Passed', 'Missed', 'Moved']}
 
+# The Marathon page, top to bottom. New items land at the end of the page, so this is also the build order.
+LAYOUT = [
+    ('Now', 'What to do this week, and what is coming up.', ['Weeks', 'Checkpoints', 'Races']),
+    ('The plan', 'The goal, the phases and the race plan.', [PLAN_PAGE]),
+    ('Looking back', 'Filled in by the coach.', ['Months', 'Training blocks']),
+]
+
 
 def _config_dir() -> str:
     base = os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config')
@@ -179,18 +186,20 @@ class PlanStore:
     def create_missing(self, plan_markdown: str) -> List[str]:
         """Create whichever of the page and tables don't exist yet. Never touches existing ones."""
         ids, made = self.discover(), []
-        if PLAN_PAGE not in ids:
-            ids[PLAN_PAGE] = self.client.create_page(self.parent, PLAN_PAGE, plan_markdown)
-            self._save_ids(ids)
-            made.append(PLAN_PAGE)
-        for table, schema in SCHEMAS.items():
-            if table in ids:
-                continue
-            config = {name: {kind: {'options': [{'name': o} for o in OPTIONS[table]]} if kind == 'select' else {}}
-                      for name, kind in schema.items()}
-            ids[table] = self.client.create_database(self.parent, table, config)
-            self._save_ids(ids)
-            made.append(table)
+        for heading, note, names in LAYOUT:
+            if not any(name in ids for name in names):
+                self.client.append_section(self.parent, heading, note)
+            for name in names:
+                if name in ids:
+                    continue
+                if name == PLAN_PAGE:
+                    ids[name] = self.client.create_page(self.parent, name, plan_markdown)
+                else:
+                    config = {column: {kind: {'options': [{'name': o} for o in OPTIONS[name]]} if kind == 'select' else {}}
+                              for column, kind in SCHEMAS[name].items()}
+                    ids[name] = self.client.create_database(self.parent, name, config)
+                self._save_ids(ids)
+                made.append(name)
         return made
 
 

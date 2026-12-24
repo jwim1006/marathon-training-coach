@@ -68,6 +68,9 @@ class FakeNotion(notion_api.Notion):
                 self.pages[new] = {"source": source, "trash": False, "props": {
                     **blank, **{k: self.typed(source, k, v) for k, v in body["properties"].items()}}}
             return {"id": new}
+        if method == "PATCH" and kind == "blocks":
+            self.blocks += [{"id": f"b{len(self.blocks)}", **b} for b in body["children"]]
+            return {}
         if method == "PATCH" and kind == "pages":
             page = self.pages[rest]
             page["trash"] = body.get("in_trash", page["trash"])
@@ -144,7 +147,8 @@ class NotionClientTests(unittest.TestCase):
 
     def test_page_id_from_links(self):
         want = "01234567-89ab-cdef-0123-456789abcdef"
-        for link in (PAGE, want, f"https://www.notion.so/me/Marathon-{PAGE}?pvs=4", f"https://app.notion.com/p/{PAGE}"):
+        for link in (PAGE, want, f"https://www.notion.so/me/Marathon-{PAGE}?pvs=4", f"https://app.notion.com/p/{PAGE}",
+                     f"https://app.notion.com/p/Race-{PAGE}?pvs=12"):
             self.assertEqual(notion_api.parse_id(link), want)
         with self.assertRaises(NotionError):
             notion_api.parse_id("https://www.notion.so/marathon")
@@ -166,9 +170,13 @@ class PlanStoreTests(Isolated):
         self.assertTrue(notion_plan.setup(seed, False)["dry_run"])
         self.assertEqual(self.notion.blocks, [])
         self.assertEqual(notion_plan.setup(seed, True)["rows_added"], {"Races": 2, "Weeks": 1})
+        page = [(b.get(b["type"]) or {}).get("title") or b["type"] for b in self.notion.blocks]
+        self.assertEqual(page, ["heading_2", "paragraph", "Weeks", "Checkpoints", "Races", "heading_2", "paragraph",
+                                "Training plan", "heading_2", "paragraph", "Months", "Training blocks"])
         plan_store.store().upsert("Weeks", "2030-11-25", {"Target km": "60"})
         self.new_process()
         self.assertEqual(notion_plan.setup(seed, True), {"created": [], "rows_added": {}})
+        self.assertEqual(len(self.notion.blocks), len(page))
         self.assertEqual(plan_store.store().read("Weeks")[0]["Target km"], "60")
         self.assertEqual(notion_plan.retire_local(True)["status"], "moved aside")
         self.assertFalse((self.config / "marathons.json").exists())

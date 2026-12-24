@@ -91,7 +91,7 @@ places: `notion_cache.json` is a last-good copy, read only when Notion is down.
 
 1. In Notion's developer portal (https://app.notion.com/developers/connections) choose **New connection**,
    name it "Marathon coach", pick **API token**, and create it. Allow it to read, update and insert content.
-2. Make an empty page called "Marathon". In its **•••** menu open **Connections** and add "Marathon coach".
+2. Make an empty page for the coach; setup builds the sections and tables on it. In its **•••** menu open **Connections** and add "Marathon coach".
    The connection can see this page and what is under it, nothing else.
 3. Add two lines to `coach.env` on the server, then recreate the container (`docker compose up -d coach`):
    ```

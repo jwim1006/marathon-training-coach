@@ -31,10 +31,11 @@ class NotionError(Exception):
 def parse_id(value: str) -> str:
     """A page id from an id or a pasted page link."""
     path = urllib.parse.urlparse(value.strip()).path
-    found = re.findall(r'[0-9a-fA-F]{32}', path.replace('-', ''))
+    # The id is the last 32 characters: a title ending in a-f would otherwise run into it.
+    found = re.search(r'[0-9a-fA-F]{32}$', path.rstrip('/').replace('-', ''))
     if not found:
         raise NotionError('NOTION_PAGE_ID is not a Notion page link or id')
-    h = found[-1].lower()
+    h = found[0].lower()
     return f'{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:]}'
 
 
@@ -144,6 +145,11 @@ class Notion:
         return self.request('POST', 'pages', {
             'parent': {'page_id': parent_page}, 'properties': {'title': {'title': rich_text(title)}},
             'markdown': markdown})['id']
+
+    def append_section(self, page_id: str, heading: str, note: str) -> None:
+        self.request('PATCH', f'blocks/{page_id}/children', {'children': [
+            {'type': 'heading_2', 'heading_2': {'rich_text': rich_text(heading)}},
+            {'type': 'paragraph', 'paragraph': {'rich_text': rich_text(note)}}]}, repeatable=False)
 
     # --- content -----------------------------------------------------------
 
