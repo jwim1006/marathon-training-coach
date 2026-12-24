@@ -23,7 +23,7 @@ import json
 import logging
 from abc import ABC, abstractmethod
 from datetime import datetime, timedelta, timezone
-from typing import Optional, Dict, List, Any
+from typing import Callable, Optional, Dict, List, Any
 
 
 def get_config_dir() -> str:
@@ -105,11 +105,21 @@ class ActivityProvider(ABC):
         returns the requested window newest-first. Repeat runs therefore make
         near-zero API calls.
         """
+        return self._sync(days, self._safe_fetch_since)
+
+    def refresh_activities(self, days: int = 28) -> List[Dict[str, Any]]:
+        """Like fetch_activities, but raises when the provider can't be reached.
+
+        For callers that must tell "nothing new" from "sync is broken".
+        """
+        return self._sync(days, self.fetch_since)
+
+    def _sync(self, days: int, fetch: Callable[[datetime], List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
         cached = self._load_activities_cache()
         now = datetime.now(timezone.utc)
 
         start = self._incremental_start(cached, now, days)
-        new_activities = self._safe_fetch_since(start)
+        new_activities = fetch(start)
 
         merged: Dict[Any, Dict[str, Any]] = {
             a['id']: a for a in cached if a.get('id')

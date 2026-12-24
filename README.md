@@ -96,7 +96,8 @@ Everything the coach knows about you lives in `~/.config/marathon-training-coach
 |------|---------------|
 | `athlete_config.json` | HR thresholds, running background, schedule preferences |
 | `athlete_context.md` | Coaching profile (goals, preferences, observed patterns) |
-| `marathons.json` | Registered races and target times |
+| `marathons.json` | Registered races and target times (kept in Notion instead once it is connected) |
+| `history.db` | Every activity, for long-term summaries |
 | `workout_notes.json` | Post-workout check-in history |
 | `strava_tokens.json` | Strava OAuth tokens |
 | `activities_cache.json` | Cached Strava activities |

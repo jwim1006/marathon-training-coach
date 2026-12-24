@@ -30,7 +30,6 @@ def get_config_dir() -> str:
     return os.path.expanduser('~/.config/marathon-training-coach')
 
 CONFIG_DIR = get_config_dir()
-MARATHONS_FILE = os.path.join(CONFIG_DIR, 'marathons.json')
 WORKOUT_NOTES_FILE = os.path.join(CONFIG_DIR, 'workout_notes.json')
 ATHLETE_CONFIG_FILE = os.path.join(CONFIG_DIR, 'athlete_config.json')
 
@@ -390,23 +389,26 @@ def summarize_strength(activities: List[Dict], target_per_week: int = 2,
 # ============================================================================
 
 def load_marathons() -> List[Dict]:
+    """The race calendar: from Notion when connected, else marathons.json (see plan_store)."""
+    import plan_store
+    from notion_api import NotionError
     try:
-        with open(MARATHONS_FILE, 'r') as f:
-            data = json.load(f)
-            if isinstance(data, list):
-                return data
-    except (FileNotFoundError, json.JSONDecodeError):
-        pass
-    return []
+        return plan_store.load_races()
+    except NotionError as e:
+        print(f"Race calendar unavailable: {e}", file=sys.stderr)
+        return []
 
 
 def get_next_marathon(marathons: Optional[List[Dict]] = None) -> Optional[Dict]:
-    if marathons is None:
-        marathons = load_marathons()
-    today = date.today().isoformat()
-    upcoming = [m for m in marathons if m.get('race_date', '') >= today]
-    upcoming.sort(key=lambda m: m.get('race_date', ''))
-    return upcoming[0] if upcoming else None
+    """The next marathon, or the next race of any distance if no marathon is planned.
+
+    Training phases count down to this race, so a shorter race or a triathlon on the way
+    must not take its place.
+    """
+    import plan_store
+    upcoming = plan_store.upcoming(load_marathons() if marathons is None else marathons)
+    full = [m for m in upcoming if safe_float(m.get('distance_km'), 42.195) >= 42]
+    return (full or upcoming or [None])[0]
 
 
 def find_marathon(marathons: List[Dict], race_name: str) -> Optional[Dict]:

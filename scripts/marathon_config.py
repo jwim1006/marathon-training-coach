@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
 Marathon Config — Manage upcoming race goals.
-Stores a list of marathons for the AI agent to reference when coaching.
+The race calendar the AI agent coaches from. It lives in Notion once that is connected,
+otherwise in marathons.json (see plan_store.py).
 
 Usage:
   python scripts/marathon_config.py set --race-date 2026-10-18 --target-time 3:30:00 --race-name "Taipei Marathon"
@@ -26,37 +27,8 @@ try:
 except ImportError:
     pass
 
-# Config
-def get_config_dir() -> str:
-    xdg_config = os.environ.get('XDG_CONFIG_HOME')
-    if xdg_config:
-        return os.path.join(xdg_config, 'marathon-training-coach')
-    return os.path.expanduser('~/.config/marathon-training-coach')
-
-CONFIG_DIR = get_config_dir()
-MARATHONS_FILE = os.path.join(CONFIG_DIR, 'marathons.json')
-os.makedirs(CONFIG_DIR, mode=0o700, exist_ok=True)
-
-
-def load_marathons() -> List[Dict]:
-    """Load marathons list from file"""
-    try:
-        with open(MARATHONS_FILE, 'r') as f:
-            data = json.load(f)
-            if isinstance(data, list):
-                return data
-    except (FileNotFoundError, json.JSONDecodeError):
-        pass
-    return []
-
-
-def save_marathons(marathons: List[Dict]):
-    """Save marathons list to file"""
-    # Sort by race date
-    marathons.sort(key=lambda m: m.get('race_date', ''))
-    with open(MARATHONS_FILE, 'w') as f:
-        json.dump(marathons, f, indent=2)
-    os.chmod(MARATHONS_FILE, 0o600)
+import plan_store
+from notion_api import NotionError
 
 
 def validate_date(date_str: str) -> bool:
@@ -88,12 +60,8 @@ def format_time(seconds: int) -> str:
 
 
 def get_next_marathon(marathons: List[Dict]) -> Optional[Dict]:
-    """Get the next upcoming marathon"""
-    today = date.today().isoformat()
-    upcoming = [m for m in marathons if m.get('race_date', '') >= today]
-    if upcoming:
-        return upcoming[0]  # already sorted by date
-    return None
+    """The next race of any distance."""
+    return next(iter(plan_store.upcoming(marathons)), None)
 
 
 def find_marathon(marathons: List[Dict], race_name: str) -> Optional[Dict]:
@@ -123,7 +91,7 @@ def cmd_set(args):
         print(f"Error: Invalid finish time format '{args.finish_time}'. Use H:MM:SS.")
         return 1
 
-    marathons = load_marathons()
+    marathons = plan_store.load_races(fresh=True)
 
     # Check if updating existing
     existing = find_marathon(marathons, args.race_name)
@@ -150,7 +118,10 @@ def cmd_set(args):
             existing['avg_pace_min_km'] = f"{pace_min}:{pace_s:02d}"
             if args.avg_hr:
                 existing['avg_hr'] = args.avg_hr
+        if args.status:
+            existing['status'] = args.status
         existing['updated_at'] = datetime.now().isoformat()
+        plan_store.save_race(existing)
         print(f"Updated: {args.race_name}")
     else:
         marathon = {
@@ -177,10 +148,10 @@ def cmd_set(args):
             marathon['avg_pace_min_km'] = f"{pace_min}:{pace_s:02d}"
             if args.avg_hr:
                 marathon['avg_hr'] = args.avg_hr
-        marathons.append(marathon)
+        if args.status:
+            marathon['status'] = args.status
+        plan_store.save_race(marathon)
         print(f"Added: {args.race_name}")
-
-    save_marathons(marathons)
 
     # Show summary
     race_date = datetime.strptime(args.race_date, '%Y-%m-%d').date()
@@ -205,7 +176,7 @@ def cmd_set(args):
 
 def cmd_list(args):
     """List all marathons"""
-    marathons = load_marathons()
+    marathons = plan_store.load_races()
     if not marathons:
         print("No marathons configured. Use 'set' to add one.")
         return 0
@@ -224,7 +195,7 @@ def cmd_list(args):
 
 def cmd_get(args):
     """Get a specific marathon or the next one"""
-    marathons = load_marathons()
+    marathons = plan_store.load_races()
     if not marathons:
         print("No marathons configured.")
         return 1
@@ -249,16 +220,10 @@ def cmd_get(args):
 
 def cmd_remove(args):
     """Remove a marathon"""
-    marathons = load_marathons()
-    original_count = len(marathons)
-    name_lower = args.race_name.lower()
-    marathons = [m for m in marathons if m.get('race_name', '').lower() != name_lower]
-
-    if len(marathons) == original_count:
+    if not plan_store.remove_race(args.race_name):
         print(f"Marathon '{args.race_name}' not found.")
         return 1
 
-    save_marathons(marathons)
     print(f"Removed: {args.race_name}")
     return 0
 
@@ -277,6 +242,7 @@ def main():
     set_parser.add_argument('--notes', help='Additional notes')
     set_parser.add_argument('--finish-time', help='Finish time for completed race (H:MM:SS)')
     set_parser.add_argument('--avg-hr', type=float, help='Average heart rate for completed race')
+    set_parser.add_argument('--status', choices=['planned', 'completed', 'cancelled'])
 
     # list
     subparsers.add_parser('list', help='List all marathons')
@@ -303,7 +269,11 @@ def main():
         'remove': cmd_remove,
     }
 
-    return commands[args.command](args)
+    try:
+        return commands[args.command](args)
+    except NotionError as e:
+        print(f"Error: {e}. Nothing was saved.")
+        return 1
 
 
 if __name__ == '__main__':

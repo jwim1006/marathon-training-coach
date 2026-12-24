@@ -1,8 +1,9 @@
 # Marathon coach on Claude Code (replaces OpenClaw + z.ai)
 
 One container: `coach_bot.py` long-polls your Telegram bot, answers you by running `claude -p` (Sonnet,
-your Claude subscription) in this repo, and posts the daily check (21:00 UTC) and the Sunday weekly report
-into the same conversation, so you can reply to an alert directly. The same `compose.yaml` runs on
+your Claude subscription) in this repo, and posts the daily check (21:00 UTC), the Sunday review and a
+monthly review (1st) into the same conversation, so you can reply directly. It also looks for new runs every
+hour and asks how they felt (`COACH_ACTIVITY_POLL_MINUTES`, 0 disables). The same `compose.yaml` runs on
 this PC (Docker Desktop; only while the PC is awake) or on a VPS (24/7).
 
 Telegram commands: `/new` starts a fresh conversation (memory files are kept).
@@ -81,6 +82,43 @@ a fresh bundle carries the old bot token, the old chat ID and Zeabur's Garmin to
    (Zeabur incident), then rerun `scripts/garmin_login.py` yourself (see "Garmin login" below).
 6. Portfolio bot: stop it on Zeabur, run `docker login ghcr.io`, then `docker compose --env-file <bundle>/images.env --profile portfolio up -d`.
 7. Delete `.migration-private/coach-final`, `.migration-private/rehearsal` and the downloads.
+
+## Notion: the plan's only home
+
+The training plan, races, weeks, checkpoints, and weekly and monthly reviews live in Notion, where you and
+the coach both edit them. Activities, laps and workout notes stay on the server. Nothing is kept in two
+places: `notion_cache.json` is a last-good copy, read only when Notion is down.
+
+1. In Notion's developer portal (https://app.notion.com/developers/connections) choose **New connection**,
+   name it "Marathon coach", pick **API token**, and create it. Allow it to read, update and insert content.
+2. Make an empty page called "Marathon". In its **•••** menu open **Connections** and add "Marathon coach".
+   The connection can see this page and what is under it, nothing else.
+3. Add two lines to `coach.env` on the server, then recreate the container (`docker compose up -d coach`):
+   ```
+   NOTION_TOKEN=<API token>
+   NOTION_PAGE_ID=<link to the Marathon page>
+   ```
+4. Create the tables and add your plan from a private seed file (never commit it). Without `--apply` it only
+   says what it would do:
+   ```bash
+   docker compose exec coach python3 scripts/notion_plan.py setup --seed <file> [--apply]
+   docker compose exec coach python3 scripts/notion_plan.py retire-local [--apply]   # sets marathons.json aside
+   ```
+
+Rerunning `setup` is safe: it adds what is missing and never changes rows you have edited. Renaming the page
+or tables is fine; renaming columns is not, because the scripts look them up by name.
+
+## Training history
+
+`history.db` holds every activity. The import runs once; afterwards the normal sync keeps it current:
+
+```bash
+docker compose exec coach python3 scripts/history.py import --count   # how much there is
+docker compose exec coach python3 scripts/history.py import --run     # 100 per request, 5 seconds apart
+docker compose exec coach python3 scripts/notion_plan.py publish-history --all
+```
+
+The import stops at the first error and keeps what it has. Wait a few hours, then run it again to resume.
 
 ## Garmin login
 
