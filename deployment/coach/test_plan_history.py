@@ -495,6 +495,24 @@ class MarathonPageTests(Isolated):
         self.assertIn("Next Marathon 2027 | City Marathon 2026", compare)     # side by side, same week
 
 
+class CacheTests(Isolated):
+    def test_two_processes_can_save_at_the_same_moment(self):
+        real, nested = os.chmod, []
+
+        def other_process_saves_first(path, mode):
+            if not nested:
+                nested.append(path)
+                with mock.patch("os.getpid", return_value=-1):
+                    plan_store._write_json("shared.json", {"from": "other"})
+            real(path, mode)
+
+        with mock.patch("os.chmod", other_process_saves_first):
+            plan_store._write_json("shared.json", {"from": "me"})
+        self.assertEqual(plan_store._read_json("shared.json", None), {"from": "me"})
+        folder = Path(plan_store._path("shared.json")).parent
+        self.assertEqual(list(folder.glob("shared.json*.tmp")), [])
+
+
 class CountingTests(Isolated):
     def test_strava_is_ignored_once_garmin_covers_the_past(self):
         db = history.connect()
