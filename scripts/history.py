@@ -133,9 +133,12 @@ def session_kind(laps: List[Dict[str, Any]], km: float, event: str = '') -> str:
         size = statistics.median(reps)
         return 'short_reps' if size < 900 else 'km_reps' if size < 2500 else 'long_reps'
     if kind == 'tempo':
-        hard = [l for l in laps if (l.get('distance') or 0) >= 2500
-                and (l.get('average_heartrate') or 0) >= VT1_HR]
-        return 'long_reps' if len(hard) >= 3 else 'tempo'
+        # By pace, as HR lags in the first rep. Back-to-back long laps are one continuous tempo.
+        speed = [l['distance'] / l['moving_time'] if (l.get('distance') or 0) >= 2500 and l.get('moving_time') else 0
+                 for l in laps]
+        work = [s >= 0.9 * max(speed) for s in speed]
+        reps = sum(w and not before for w, before in zip(work, [False] + work))
+        return 'long_reps' if reps >= 3 else 'tempo'
     return kind
 
 
@@ -164,6 +167,8 @@ def sync_caches(db: sqlite3.Connection) -> None:
             continue
         if isinstance(data, list):
             upsert(db, source, data)
+    events = {(r['source'], r['id']): r['event'] for r in db.execute(
+        'SELECT source, id, event FROM activity_extras WHERE event IS NOT NULL')}
     stored = {(r['source'], r['id']) for r in db.execute(
         'SELECT source, id FROM key_sessions WHERE fetched_at IS NOT NULL')}
     for source, name in (('strava', 'activity_details_cache.json'), ('garmin', 'activity_details_cache_garmin.json')):
@@ -176,7 +181,8 @@ def sync_caches(db: sqlite3.Connection) -> None:
             laps = a.get('laps') if isinstance(a, dict) else None
             if laps and a.get('type') in RUN_TYPES and (source, key) not in stored:
                 save_laps(db, source, key, laps,
-                          session_kind(laps, float(a.get('distance') or 0) / 1000, a.get('event') or ''))
+                          session_kind(laps, float(a.get('distance') or 0) / 1000,
+                                       a.get('event') or events.get((source, key), '')))
 
 
 def load(db: sqlite3.Connection, start: Optional[date] = None, end: Optional[date] = None) -> List[Dict]:

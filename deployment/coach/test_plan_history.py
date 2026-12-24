@@ -386,11 +386,23 @@ class HistoryTests(Isolated):
         def reps(n, metres, pace=240):
             rest = {"distance": 200, "moving_time": 90, "average_heartrate": 120}
             rep = {"distance": metres, "moving_time": metres / 1000 * pace, "average_heartrate": utils.VT1_HR + 10}
-            return [x for _ in range(n) for x in (rep, rest)]
+            return [dict(x) for _ in range(n) for x in (rep, rest)]
         for laps, km, kind in ((reps(12, 400), 7, "short_reps"), (reps(6, 1000), 8, "km_reps"),
                                (reps(3, 4000), 13, "long_reps"), (reps(1, 8000), 9, "tempo")):
             self.assertEqual(history.session_kind(laps, km), kind)
         self.assertEqual(history.session_kind([], 10, "race"), "race")
+        slow_start = reps(3, 4000)
+        slow_start[0]["average_heartrate"] = utils.VT1_HR - 5
+        self.assertEqual(history.session_kind(slow_start, 13), "long_reps")
+        self.assertEqual(history.session_kind(reps(3, 4000)[::2], 12), "tempo")      # one continuous run
+
+    def test_cached_laps_take_the_race_flag_from_the_activity_list(self):
+        run = activity(1, "2030-07-01T07:00:00Z", 42.2, 200)
+        self.write("activity_details_cache_garmin.json", {"1": {**run, "laps": self.LAPS * 42}})
+        db = history.connect()
+        history.upsert(db, "garmin", [{**run, "event": "race"}])
+        history.sync_caches(db)
+        self.assertEqual(history.sessions(db)[0]["kind"], "race")
 
     def test_garmin_payload_keeps_elapsed_time_max_hr_and_event(self):
         from garmin_fetcher import GarminProvider
