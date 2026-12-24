@@ -5,8 +5,9 @@ Telegram <-> Claude Code bridge for the marathon coach. Replaces OpenClaw.
 One process, standard library only:
   * long-polls the Telegram bot and answers messages from the athlete's chat
     by running `claude -p` in this repo, resuming one ongoing conversation;
-  * runs the scheduled daily check and weekly report in that same conversation,
-    so replying to an alert continues the thread.
+  * runs the scheduled daily check, weekly review and monthly comparison in that
+    same conversation, so replying to an alert continues the thread;
+  * notices newly synced runs and asks how they felt.
 
 Messages from any other chat are ignored. Claude runs in dontAsk mode with a
 fixed tool allowlist: it can run the coach scripts, read files and edit the
@@ -17,6 +18,8 @@ Env vars:
     CLAUDE_CODE_OAUTH_TOKEN                from `claude setup-token` (subscription)
     COACH_MODEL                            default: sonnet
     COACH_TELEGRAM_POLL                    0 disables polling (schedules still run)
+    COACH_ACTIVITY_POLL_MINUTES            how often to look for new runs, default 60; 0 disables
+    NOTION_TOKEN, NOTION_PAGE_ID           the training plan's home (see scripts/plan_store.py)
 
 Usage:
     python3 coach_bot.py                   run forever
@@ -49,6 +52,12 @@ MODEL = os.environ.get('COACH_MODEL', 'sonnet')
 POLL_TIMEOUT = 30          # seconds; also bounds how late a schedule check can be
 CLAUDE_TIMEOUT = 15 * 60
 CATCH_UP_WINDOW = timedelta(hours=3)   # run a missed job if we wake up within this window
+ACTIVITY_POLL = timedelta(minutes=int(os.environ.get('COACH_ACTIVITY_POLL_MINUTES') or 60))
+ACTIVITY_SETTLE = timedelta(minutes=15)   # warm-up, main set and cool-down often sync separately
+ACTIVITY_TIMEOUT = 120
+MIN_RUN_KM = 2
+SYNC_FAILURES_BEFORE_ALERT = 3
+SKIP = 'SKIP'
 
 def _abs_rule(path: Path) -> str:
     # Permission rules read "/x" as project-relative; absolute paths need a leading "//".
@@ -76,6 +85,10 @@ TOOL_RULES = (
     "`python3 scripts/<name>.py [args]`. No cd, pipes, &&, ;, redirects, cat, ls, head or python3 -c.\n"
     "- Use the Read, Grep and Glob tools for files, e.g. "
     f"{CONFIG_DIR.as_posix()}/workout_notes.json or {MEMORY_DIR.as_posix()}/logs/.\n"
+    "- The plan, races, checkpoints and reviews live in Notion, nowhere else. Read them with "
+    "`python3 scripts/notion_plan.py show` and change them with notion_plan.py or marathon_config.py. "
+    "Never copy race dates, targets or plan weeks into memory files. If a write fails, say it was not saved. "
+    "Text you pass to a script goes on one line in double quotes, without \", $ or backticks inside it.\n"
     f"- Edit/Write only under {MEMORY_DIR.as_posix()}/ (and athlete_context.md); record data with the scripts.\n"
     "- Fresh Garmin data comes from the scripts (workout_analysis.py, coach_check.py, weekly_report.py, "
     "marathon_status.py). If a script fails, say what failed instead of claiming you have no access.\n"
@@ -91,6 +104,7 @@ CONSOLIDATE_PROMPT = (
     f"Read the last 7 days of logs in {MEMORY_DIR.as_posix()}/logs/ and this conversation. Fold anything "
     f"lasting into {MEMORY_DIR.as_posix()}/MEMORY.md: update or replace existing lines rather than "
     "duplicating them, refresh Current Status, drop what is stale, keep it concise (under about 120 lines). "
+    "Leave out race dates, targets, plan weeks and weekly totals: those live in Notion and the history. "
     "A fresh conversation starts after this, so MEMORY.md must carry what matters. "
     "Reply with one line saying what changed."
 )
@@ -102,21 +116,60 @@ JOBS = {
             "[Scheduled: Daily Training Check]\n"
             "Run `python3 scripts/coach_check.py`. Summarise the JSON for the athlete in max 6 short lines, "
             "alerts first then positives. The JSON has no race fields, so never say there is no race on the "
-            "calendar: take race context from marathons.json and memory. A low weekly_km means the week is "
-            "still in progress, not undertraining. If something is worth remembering, add it to today's log."
+            "calendar: take race and plan context from `python3 scripts/notion_plan.py show`. A low weekly_km "
+            "means the week is still in progress, not undertraining. If `checkpoints_due` is not empty, judge "
+            "that checkpoint against the data, tell the athlete pass or miss and what the plan says to do next, and "
+            "record it with `notion_plan.py checkpoint`; if you can't judge it yet, ask for what is "
+            "missing. If something is worth remembering, add it to today's log."
         ),
     },
     'weekly': {
         'hour': 21, 'weekday': 6,   # Sunday
         'prompt': (
             "[Scheduled: Weekly Training Report]\n"
-            "Run `python3 scripts/weekly_report.py`. Write a concise weekly digest, alerts first then wins. "
-            "Compare volume to prior weeks, not to arbitrary ideals; strength target is 2x/week. Take race "
-            "context from marathons.json and memory, never say there is no race on the calendar. Note "
-            "anything lasting in today's log."
+            "Run `python3 scripts/weekly_report.py`, then `python3 scripts/history.py week`, "
+            "`python3 scripts/history.py compare` and `python3 scripts/notion_plan.py show`. Write the Sunday "
+            "review: the five numbers (km against target, longest run, easy-run HR, strength sessions out of "
+            "2, any pain), how it compares with the same point in past blocks if a block is under way, and one "
+            "focus for next week. The athlete's running coach sets the sessions, so suggest, don't prescribe. Take pain "
+            "from the conversation and notes; if unknown, say so. Save the review with `python3 "
+            "scripts/notion_plan.py review --pain \"...\" --text \"...\"`, and say so if saving failed."
+        ),
+    },
+    'monthly': {
+        'hour': 21, 'weekday': None, 'day': 1,
+        'prompt': (
+            "[Scheduled: Monthly Review]\n"
+            "Run `python3 scripts/notion_plan.py publish-history`, `python3 scripts/history.py months --last 6`, "
+            "`python3 scripts/history.py compare` and `python3 scripts/notion_plan.py show`. In max 8 short "
+            "lines, review the month that just ended: the trend in volume, strength and fitness, how it "
+            "compares with the plan and with past blocks, and whether the next checkpoint looks on track. Save "
+            "it with `python3 scripts/notion_plan.py month-review --text \"...\"`, and say so if saving failed."
         ),
     },
 }
+
+RUN_PROMPT = (
+    "[Automatic: new run synced from Garmin]\n"
+    "{runs}\n"
+    "These may be parts of one session. First check today's conversation and `python3 scripts/workout_notes.py "
+    f"list --last 5`: if the athlete has already told you how this session felt, reply with exactly {SKIP}. Otherwise "
+    "run `python3 scripts/workout_analysis.py --activity-id ID` for the main part and send at most 5 short "
+    "lines: what the session was, the one thing that stands out, then ask how it felt from 1 to 10 and whether anything "
+    "hurt. For an easy run keep it to 2 lines. Log the note once they answer."
+)
+
+LOGIN_ALERT = (
+    "I can't sync with Garmin, so I'm not seeing your new runs. The login has probably expired. "
+    "On the server, run garmin_login.py once (see \"Garmin login\" in deployment/coach/README.md)."
+)
+SYNC_ALERT = "Garmin sync has been failing for a few hours, so I may be missing your latest runs. I'll keep trying."
+
+CLAUDE_ERRORS = (
+    "Sorry, I couldn't think that through just now (Claude error). Try again shortly.",
+    "Sorry, that failed. I've started a fresh conversation; please resend.",
+    "Sorry, that failed (Claude error). Try again shortly.",
+)
 
 logger = logging.getLogger('coach_bot')
 
@@ -198,13 +251,13 @@ def ask_claude(prompt: str, session_id: str | None) -> tuple[str, str | None]:
         result = json.loads(proc.stdout)
     except json.JSONDecodeError:
         logger.error("claude exited %s: %s", proc.returncode, proc.stderr.strip()[-500:])
-        return "Sorry, I couldn't think that through just now (Claude error). Try again shortly.", session_id
+        return CLAUDE_ERRORS[0], session_id
     if result.get('is_error'):
         logger.error("claude returned an error result: %s", str(result.get('result'))[:500])
         if session_id:
             # A stale or missing session is the usual cause: start a new one next time.
-            return "Sorry, that failed. I've started a fresh conversation; please resend.", None
-        return "Sorry, that failed (Claude error). Try again shortly.", None
+            return CLAUDE_ERRORS[1], None
+        return CLAUDE_ERRORS[2], None
     return result.get('result', ''), result.get('session_id') or session_id
 
 
@@ -253,11 +306,87 @@ def due_jobs(state: dict, now: datetime) -> list:
     for name, job in JOBS.items():
         if job['weekday'] is not None and now.weekday() != job['weekday']:
             continue
+        if job.get('day') and now.day != job['day']:
+            continue
         scheduled = now.replace(hour=job['hour'], minute=0, second=0, microsecond=0)
         already = state.get('last_run', {}).get(name) == now.date().isoformat()
         if not already and scheduled <= now < scheduled + CATCH_UP_WINDOW:
             due.append(name)
     return due
+
+
+# ----------------------------------------------------------------------------
+# New runs
+# ----------------------------------------------------------------------------
+
+def recent_activities() -> dict:
+    """Sync and list recent activities: {'activities': [...]} or {'error': ...}."""
+    try:
+        proc = subprocess.run([sys.executable, str(REPO / 'scripts' / 'new_activities.py')], capture_output=True,
+                              text=True, encoding='utf-8', cwd=REPO, timeout=ACTIVITY_TIMEOUT)
+        return json.loads(proc.stdout)
+    except (subprocess.TimeoutExpired, json.JSONDecodeError, OSError) as e:
+        return {'error': 'sync', 'reason': type(e).__name__}
+
+
+def check_new_runs(state: dict, chat_id: str, now: datetime) -> datetime:
+    """Message the athlete about newly synced runs. Returns when to look again."""
+    result = recent_activities()
+    if 'error' in result:
+        note_sync_failure(state, chat_id, result, now)
+        return now + ACTIVITY_POLL
+    state.pop('sync_failures', None)
+
+    found = {a['id']: a for a in result['activities']}
+    if 'seen_activities' not in state:      # first ever check: everything so far is old news
+        state['seen_activities'] = sorted(found)
+        save_state(state)
+        return now + ACTIVITY_POLL
+
+    fresh = [i for i in found if i not in state['seen_activities']]
+    runs = sorted((found[i] for i in fresh if found[i]['type'] in ('Run', 'VirtualRun')), key=lambda a: a['start'])
+    if not any(r['km'] >= MIN_RUN_KM for r in runs):
+        # Nothing to ask about yet. A short warm-up stays unseen, so it is grouped with the run that follows.
+        state['seen_activities'] = remember(state, [i for i in fresh if i not in {r['id'] for r in runs}])
+        state.pop('pending_runs', None)
+        save_state(state)
+        return now + ACTIVITY_POLL
+    ids = [r['id'] for r in runs]
+    if state.get('pending_runs') != ids:    # wait for the rest of the session to sync
+        state['pending_runs'] = ids
+        save_state(state)
+        return now + ACTIVITY_SETTLE
+
+    listing = '\n'.join(f"- id {r['id']}: {r['name']}, {r['km']} km, started {r['start'][:16]}" for r in runs)
+    reply, state['session_id'] = ask_claude(RUN_PROMPT.format(runs=listing), state.get('session_id'))
+    if reply in CLAUDE_ERRORS:              # keep it pending and try again at the next check
+        save_state(state)
+        return now + ACTIVITY_POLL
+    # Saved before sending: a repeat after a crash is worse than one missed check-in.
+    state['seen_activities'] = remember(state, fresh)
+    state.pop('pending_runs', None)
+    save_state(state)
+    if reply.strip().strip('.') != SKIP:
+        send_text(chat_id, reply)
+    return now + ACTIVITY_POLL
+
+
+def remember(state: dict, ids: list) -> list:
+    return (state['seen_activities'] + ids)[-200:]
+
+
+def note_sync_failure(state: dict, chat_id: str, result: dict, now: datetime) -> None:
+    """One message per outage per day, and only once it is clearly not a blip."""
+    state['sync_failures'] = state.get('sync_failures', 0) + 1
+    logger.warning("Activity sync failed (%s), %s in a row", result.get('reason') or result['error'],
+                   state['sync_failures'])
+    today = now.date().isoformat()
+    if state['sync_failures'] >= SYNC_FAILURES_BEFORE_ALERT and state.get('sync_alerted') != today:
+        state['sync_alerted'] = today
+        save_state(state)
+        send_text(chat_id, LOGIN_ALERT if result['error'] == 'login' else SYNC_ALERT)
+        return
+    save_state(state)
 
 
 # ----------------------------------------------------------------------------
@@ -268,6 +397,7 @@ def serve(chat_id: str) -> None:
     poll = os.environ.get('COACH_TELEGRAM_POLL', '1') != '0'
     state = load_state()
     logger.info("Coach bot started (model=%s, polling=%s)", MODEL, poll)
+    next_activity_check = datetime.now(timezone.utc)
     while True:
         for name in due_jobs(state, datetime.now(timezone.utc)):
             logger.info("Running scheduled job: %s", name)
@@ -277,6 +407,14 @@ def serve(chat_id: str) -> None:
                 logger.exception("Scheduled job %s failed", name)
                 state.setdefault('last_run', {})[name] = datetime.now(timezone.utc).date().isoformat()
                 save_state(state)
+
+        now = datetime.now(timezone.utc)
+        if ACTIVITY_POLL and now >= next_activity_check:
+            next_activity_check = now + ACTIVITY_POLL
+            try:
+                next_activity_check = check_new_runs(state, chat_id, now)
+            except Exception:
+                logger.exception("New-run check failed")
 
         if not poll:
             time.sleep(POLL_TIMEOUT)

@@ -1,0 +1,401 @@
+"""Offline checks for the Notion plan store, the training history and the post-run check-in."""
+from datetime import date, datetime, timedelta, timezone
+import email.message
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest import mock
+import urllib.error
+
+os.environ.setdefault("XDG_CONFIG_HOME", tempfile.mkdtemp())
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+import coach_bot
+import history
+import notion_api
+import notion_plan
+import plan_store
+import utils
+from notion_api import NotionError
+
+PAGE = "0123456789abcdef0123456789abcdef"
+
+
+class FakeNotion(notion_api.Notion):
+    """In-memory Notion behind the real client's request(), so payload shapes are exercised."""
+
+    def __init__(self):
+        super().__init__("token")
+        self.blocks, self.sources, self.pages, self.markdowns = [], {}, {}, {}
+        self.down, self.calls = False, []
+
+    def request(self, method, path, body=None, query=None, repeatable=None):
+        self.calls.append((method, path))
+        if self.down:
+            raise NotionError("Notion unreachable")
+        kind, _, rest = path.partition("/")
+        if method == "GET" and kind == "blocks":
+            return {"results": self.blocks, "has_more": False, "next_cursor": None}
+        if method == "GET" and path.endswith("/markdown"):
+            return {"markdown": self.markdowns[rest.split("/")[0]]}
+        if method == "GET" and kind == "databases":
+            return {"data_sources": [{"id": "ds-" + rest}]}
+        if method == "POST" and path == "databases":
+            title = body["title"][0]["text"]["content"]
+            self.blocks.append({"id": title, "type": "child_database", "child_database": {"title": title}})
+            self.sources["ds-" + title] = body["initial_data_source"]["properties"]
+            return {"id": title}            # the partial response the API may give
+        if method == "POST" and path.endswith("/query"):
+            source = path.split("/")[1]
+            if source not in self.sources:
+                raise NotionError("not found", 404)
+            wanted = {v for _, v in query}
+            return {"results": [{"id": i, "in_trash": p["trash"], "properties":
+                                 {k: v for k, v in p["props"].items() if k in wanted}}
+                                for i, p in self.pages.items() if p["source"] == source], "has_more": False}
+        if method == "POST" and path == "pages":
+            new = f"page{len(self.pages) + len(self.markdowns)}"
+            if "page_id" in body["parent"]:
+                self.markdowns[new] = body["markdown"]
+                title = body["properties"]["title"]["title"][0]["text"]["content"]
+                self.blocks.append({"id": new, "type": "child_page", "child_page": {"title": title}})
+            else:
+                source = body["parent"]["data_source_id"]
+                blank = {k: self.typed(source, k, None) for k in self.sources[source]}
+                self.pages[new] = {"source": source, "trash": False, "props": {
+                    **blank, **{k: self.typed(source, k, v) for k, v in body["properties"].items()}}}
+            return {"id": new}
+        if method == "PATCH" and kind == "blocks":
+            self.blocks += [{"id": f"b{len(self.blocks)}", **b} for b in body["children"]]
+            return {}
+        if method == "PATCH" and kind == "pages":
+            page = self.pages[rest]
+            page["trash"] = body.get("in_trash", page["trash"])
+            page["props"].update({k: self.typed(page["source"], k, v) for k, v in body.get("properties", {}).items()})
+            return {}
+        raise AssertionError((method, path))
+
+    def typed(self, source, name, value):
+        kind = next(iter(self.sources[source][name]))       # KeyError = a column the schema lacks
+        if value is not None:
+            assert list(value) == [kind], (name, value, kind)
+        return {"type": kind, kind: value[kind] if value else ([] if kind in ("title", "rich_text") else None)}
+
+
+class Isolated(unittest.TestCase):
+    """A fresh config directory, with Notion connected to a fake."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(self.dir.cleanup)
+        self.config = Path(self.dir.name) / "marathon-training-coach"
+        self.config.mkdir()
+        env = {"XDG_CONFIG_HOME": self.dir.name, "NOTION_TOKEN": "t", "NOTION_PAGE_ID": PAGE}
+        for patch in (mock.patch.dict(os.environ, env), mock.patch.object(history, "CONFIG_DIR", str(self.config)),
+                      mock.patch.object(history, "DB_FILE", str(self.config / "history.db"))):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.notion = FakeNotion()
+        self.new_process()
+        self.addCleanup(setattr, plan_store, "_store", None)
+
+    def new_process(self):
+        plan_store._store = plan_store.PlanStore(self.notion)
+        return plan_store._store
+
+    def seed(self, **tables):
+        path = self.config / "seed.json"
+        path.write_text(json.dumps({"plan_markdown": "# Plan", **tables}), encoding="utf-8")
+        return str(path)
+
+    def write(self, name, data):
+        (self.config / name).write_text(json.dumps(data), encoding="utf-8")
+
+
+class NotionClientTests(unittest.TestCase):
+    def call(self, answers, *args, **kwargs):
+        def respond(*_, **__):
+            answer = answers.pop(0)
+            if isinstance(answer, int):
+                headers = email.message.Message()
+                headers["Retry-After"] = "1"
+                raise urllib.error.HTTPError("u", answer, "x", headers, io.BytesIO(b'{"code":"c","message":"m"}'))
+            if isinstance(answer, Exception):
+                raise answer
+            return io.BytesIO(json.dumps(answer).encode())
+        with mock.patch("urllib.request.urlopen", respond), mock.patch("time.sleep"):
+            return notion_api.Notion("secret").request(*args, **kwargs)
+
+    def test_rate_limit_is_retried_even_for_creates(self):
+        self.assertEqual(self.call([429, 529, {"id": "x"}], "POST", "pages", {}), {"id": "x"})
+
+    def test_uncertain_create_is_not_repeated(self):
+        for failure in (503, urllib.error.URLError("reset")):
+            answers = [failure, {"id": "duplicate"}]
+            with self.assertRaises(NotionError):
+                self.call(answers, "POST", "pages", {})
+            self.assertEqual(len(answers), 1)
+
+    def test_reads_survive_a_blip_and_errors_hide_the_token(self):
+        self.assertEqual(self.call([503, {"ok": 1}], "GET", "x"), {"ok": 1})
+        with self.assertRaises(NotionError) as caught:
+            self.call([401], "GET", "x")
+        self.assertNotIn("secret", str(caught.exception))
+
+    def test_page_id_from_links(self):
+        want = "01234567-89ab-cdef-0123-456789abcdef"
+        for link in (PAGE, want, f"https://www.notion.so/me/Marathon-{PAGE}?pvs=4", f"https://app.notion.com/p/{PAGE}",
+                     f"https://app.notion.com/p/Race-{PAGE}?pvs=12"):
+            self.assertEqual(notion_api.parse_id(link), want)
+        with self.assertRaises(NotionError):
+            notion_api.parse_id("https://www.notion.so/marathon")
+
+    def test_long_text_is_split_and_rejoined(self):
+        text = "x" * 4500
+        value = notion_api.to_property("rich_text", text)
+        self.assertEqual([len(t["text"]["content"]) for t in value["rich_text"]], [2000, 2000, 500])
+        self.assertEqual(notion_api.from_property({"type": "rich_text", **value}), text)
+
+
+class PlanStoreTests(Isolated):
+    RACE = {"Race": "Test Marathon", "Date": "2030-12-01", "Distance km": 42.195, "Status": "Planned", "Target": "3:00:00"}
+
+    def test_setup_is_a_dry_run_first_then_idempotent_and_keeps_edits(self):
+        self.write("marathons.json", [{"race_name": "Old Race", "race_date": "2020-04-05", "distance_km": 42.195,
+                                       "finish_time": "3:30:00", "status": "completed"}])
+        seed = self.seed(Races=[self.RACE], Weeks=[{"Week": "2030-11-25", "Start": "2030-11-25", "Target km": "50"}])
+        self.assertTrue(notion_plan.setup(seed, False)["dry_run"])
+        self.assertEqual(self.notion.blocks, [])
+        self.assertEqual(notion_plan.setup(seed, True)["rows_added"], {"Races": 2, "Weeks": 1})
+        page = [(b.get(b["type"]) or {}).get("title") or b["type"] for b in self.notion.blocks]
+        self.assertEqual(page, ["heading_2", "paragraph", "Weeks", "Checkpoints", "Races", "heading_2", "paragraph",
+                                "Training plan", "heading_2", "paragraph", "Months", "Training blocks"])
+        plan_store.store().upsert("Weeks", "2030-11-25", {"Target km": "60"})
+        self.new_process()
+        self.assertEqual(notion_plan.setup(seed, True), {"created": [], "rows_added": {}})
+        self.assertEqual(len(self.notion.blocks), len(page))
+        self.assertEqual(plan_store.store().read("Weeks")[0]["Target km"], "60")
+        self.assertEqual(notion_plan.retire_local(True)["status"], "moved aside")
+        self.assertFalse((self.config / "marathons.json").exists())
+        self.assertEqual([r["race_name"] for r in plan_store.load_races()], ["Old Race", "Test Marathon"])
+
+    def test_retire_refuses_while_a_race_is_missing(self):
+        notion_plan.setup(self.seed(), True)
+        self.write("marathons.json", [{"race_name": "Late addition", "race_date": "2031-01-01"}])
+        with self.assertRaises(NotionError):
+            notion_plan.retire_local(True)
+        self.assertTrue((self.config / "marathons.json").exists())
+
+    def test_edit_in_notion_is_seen_next_time_and_outage_uses_last_copy(self):
+        notion_plan.setup(self.seed(Races=[self.RACE]), True)
+        row = next(p for p in self.notion.pages.values() if p["source"] == "ds-Races")
+        row["props"]["Date"]["date"] = {"start": "2030-12-08"}      # the athlete moves the race on a phone
+        self.new_process()
+        self.assertEqual(utils.load_marathons()[0]["race_date"], "2030-12-08")
+        self.notion.down = True
+        self.new_process()
+        shown = notion_plan.show(today=date(2030, 12, 2))
+        self.assertEqual(shown["upcoming_races"][0]["race_date"], "2030-12-08")
+        self.assertIn("warning", shown)
+        with self.assertRaises(NotionError):        # and nothing is written on the side
+            plan_store.save_race({"race_name": "New", "race_date": "2031-01-01"})
+        self.assertFalse((self.config / "marathons.json").exists())
+
+    def test_recreated_table_is_found_again(self):
+        notion_plan.setup(self.seed(Races=[self.RACE]), True)
+        ids = plan_store.store()._ids()
+        plan_store.store()._save_ids({**ids, "Races": "ds-gone"})
+        self.new_process()
+        self.assertEqual(len(plan_store.load_races()), 1)
+
+    def test_phase_counts_down_to_the_marathon_not_the_triathlon(self):
+        soon = {"race_name": "Tri", "race_date": "2090-08-01", "distance_km": 21.1}
+        off = {"race_name": "Off", "race_date": "2090-07-01", "distance_km": 42.195, "status": "cancelled"}
+        main = {"race_name": "Main", "race_date": "2090-12-01", "distance_km": 42.195}
+        self.assertEqual(utils.get_next_marathon([main, off, soon])["race_name"], "Main")
+        self.assertEqual(utils.get_next_marathon([soon])["race_name"], "Tri")
+
+    def test_checkpoints_fall_due_and_close(self):
+        notion_plan.setup(self.seed(Checkpoints=[{"Checkpoint": "10K", "Date": "2030-05-01", "Status": "Planned"}]), True)
+        self.assertEqual(notion_plan.show(today=date(2030, 4, 30))["checkpoints_due"], [])
+        self.assertEqual(len(notion_plan.show(today=date(2030, 5, 1))["checkpoints_due"]), 1)
+        with self.assertRaises(NotionError):
+            notion_plan.checkpoint("5K", "Passed", "typo in the name")
+        notion_plan.checkpoint("10K", "Passed", "38:20")
+        self.new_process()
+        shown = notion_plan.show(today=date(2030, 5, 2))
+        self.assertEqual((shown["checkpoints_due"], shown["checkpoints_done"][0]["Result"]), ([], "38:20"))
+
+    def test_without_notion_races_stay_in_the_local_file(self):
+        with mock.patch.dict(os.environ, {"NOTION_TOKEN": ""}):
+            plan_store.save_race({"race_name": "Local", "race_date": "2090-01-01"})
+            self.assertEqual(utils.load_marathons()[0]["race_name"], "Local")
+            self.assertTrue(plan_store.remove_race("local"))
+        self.assertEqual(self.notion.calls, [])
+
+
+def activity(i, start, km=10.0, minutes=60.0, hr=140, kind="Run", local=None):
+    a = {"id": i, "type": kind, "name": f"a{i}", "start_date": start, "distance": km * 1000,
+         "moving_time": minutes * 60, "average_heartrate": hr}
+    return {**a, "start_date_local": local} if local else a
+
+
+class HistoryTests(Isolated):
+    def test_strava_copy_in_another_time_zone_is_not_counted_twice(self):
+        db = history.connect()
+        history.upsert(db, "garmin", [activity(1, "2026-07-05T09:00:10Z")])
+        history.upsert(db, "strava", [activity(2, "2026-07-05T08:00:00Z", local="2026-07-05T09:00:00Z"),
+                                      activity(3, "2026-07-05T17:00:00Z", local="2026-07-05T18:00:00Z")])
+        self.assertEqual([r["id"] for r in history.load(db)], ["1", "3"])
+
+    def test_duplicate_across_midnight(self):
+        db = history.connect()
+        history.upsert(db, "garmin", [activity(1, "2026-07-06T00:01:00Z")])
+        history.upsert(db, "strava", [activity(2, "x", local="2026-07-05T23:59:00Z")])
+        self.assertEqual(history.load(db, date(2026, 7, 5), date(2026, 7, 5)), [])
+
+    def test_week_numbers(self):
+        db = history.connect()
+        history.upsert(db, "garmin", [
+            activity(1, "2026-07-06T07:00:00Z", 10, 62, 138), activity(2, "2026-07-09T07:00:00Z", 16, 72, 175),
+            activity(3, "2026-07-12T07:00:00Z", 30, 150, 168), activity(4, "2026-07-07T18:00:00Z", 0, 25, 100, "WeightTraining"),
+            activity(5, "2026-07-08T18:00:00Z", 0, 5, 100, "WeightTraining"), activity(6, "2026-07-13T07:00:00Z")])
+        n = history.week(db, date(2026, 7, 8))
+        self.assertEqual((n["week"], n["km"], n["longest_km"], n["easy_run_hr"], n["strength_sessions"]),
+                         ("2026-07-06", 56.0, 30.0, 138, 1))
+        self.assertIsNone(n["fitness"])     # under six weeks of data
+
+    def test_steady_load_converges(self):
+        first = date(2025, 1, 1)
+        acts = [{"day": (first + timedelta(days=i)).isoformat(), "type": "Run", "minutes": 60, "hr": utils.VT1_HR}
+                for i in range(400)]
+        fit = history.fitness(acts, first + timedelta(days=399))
+        self.assertAlmostEqual(fit["fitness_ctl"], 100, delta=0.1)
+        self.assertAlmostEqual(fit["form_tsb"], 0, delta=0.1)
+
+    def test_block_leaves_out_race_week_and_compare_lines_up(self):
+        db = history.connect()
+        races = [{"race_name": "Past", "race_date": "2026-04-12", "distance_km": 42.195, "finish_time": "3:10:00"},
+                 {"race_name": "Next", "race_date": "2026-12-06", "distance_km": 42.195}]
+        acts, n = [], 0
+        for race, km in (("2026-04-12", 20), ("2026-12-06", 25)):
+            week_one = history.monday(date.fromisoformat(race)) - timedelta(weeks=15)
+            for w in range(16):
+                n += 1
+                acts.append(activity(n, f"{week_one + timedelta(weeks=w, days=6)}T09:00:00Z", 42.2 if w == 15 else km + w))
+        history.upsert(db, "garmin", acts)
+        block = history.blocks(db, races, date(2026, 5, 1))[0]
+        self.assertEqual((block["weeks"], block["peak_week_km"], block["longest_run_km"], block["average_week_km"]),
+                         (15, 34, 34, 27))
+        start = date(2026, 8, 17)           # Monday, 16 weeks before Next
+        self.assertEqual(history.compare(db, races, start)["status"], "block not under way")
+        for today, weeks in ((start + timedelta(days=6), 1), (start + timedelta(days=7), 1), (start + timedelta(weeks=5, days=2), 5)):
+            c = history.compare(db, races, today)
+            self.assertEqual((c["weeks_completed"], len(c["current"]["weekly_km"]), len(c["previous"][0]["weekly_km"])),
+                             (weeks,) * 3)
+            self.assertEqual(c["current"]["weekly_km"][0] - c["previous"][0]["weekly_km"][0], 5)
+
+    def test_import_stops_on_first_error_and_resumes(self):
+        db = history.connect()
+        total = [{"activityId": i} for i in range(1, 251)]
+        convert = lambda a: activity(a["activityId"], f"2020-01-01T{a['activityId'] % 24:02d}:00:00Z")
+
+        class Client:
+            fail_at, asked = 100, []
+
+            def get_activities(self, start, limit):
+                self.asked.append(start)
+                if start == self.fail_at:
+                    raise RuntimeError("429")
+                return total[start:start + limit]
+
+        client = Client()
+        first = history.import_garmin(db, client, convert, pause=0)
+        self.assertEqual((first["status"], first["next_offset"], client.asked), ("stopped", 100, [0, 100]))
+        client.fail_at = None
+        self.assertEqual(history.import_garmin(db, client, convert, pause=0)["status"], "complete")
+        self.assertEqual(client.asked, [0, 100, 100, 200])
+        self.assertEqual(history.status(db)["sources"][0]["activities"], 250)
+
+    def test_weekly_review_saves_numbers_and_republishing_keeps_words(self):
+        self.write("activities_cache_garmin.json", [activity(1, "2026-07-06T07:00:00Z", 12, 72, 139)])
+        notion_plan.setup(self.seed(Weeks=[{"Week": "2026-07-06", "Start": "2026-07-06", "Target km": "50"}]), True)
+        notion_plan.review(date(2026, 7, 12), "none", "Good week")
+        notion_plan.month_review("2026-07", "Solid")
+        notion_plan.publish_history()
+        self.new_process()
+        week = plan_store.store().read("Weeks")
+        self.assertEqual((len(week), week[0]["Target km"], week[0]["Actual km"], week[0]["Review"]), (1, "50", 12, "Good week"))
+        self.assertEqual(plan_store.store().read("Months")[0]["Review"], "Solid")
+
+
+class NewRunTests(unittest.TestCase):
+    NOW = datetime(2026, 12, 24, 9, tzinfo=timezone.utc)
+
+    def setUp(self):
+        self.sent, self.prompts, self.reply = [], [], "Nice run. How did it feel, 1 to 10?"
+        for name, value in (("send_text", lambda c, t: self.sent.append(t)), ("save_state", lambda s: None),
+                            ("ask_claude", self.ask)):
+            patch = mock.patch.object(coach_bot, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def ask(self, prompt, session):
+        self.prompts.append(prompt)
+        return self.reply, "s"
+
+    def check(self, state, *acts, error=None):
+        result = {"error": error} if error else {"activities": [
+            {"id": i, "type": kind, "name": i, "start": "2026-12-24T08:00:00Z", "km": km} for i, kind, km in acts]}
+        with mock.patch.object(coach_bot, "recent_activities", lambda: result):
+            return coach_bot.check_new_runs(state, "1", self.NOW) - self.NOW
+
+    def test_first_check_is_silent_then_a_run_is_asked_about_once(self):
+        state = {}
+        self.check(state, ("old", "Run", 10))
+        self.assertEqual(self.check(state, ("old", "Run", 10), ("warm", "Run", 3)), coach_bot.ACTIVITY_SETTLE)
+        both = (("old", "Run", 10), ("warm", "Run", 3), ("main", "Run", 12))
+        self.assertEqual(self.check(state, *both), coach_bot.ACTIVITY_SETTLE)   # still arriving
+        self.assertEqual(self.sent, [])
+        self.check(state, *both)
+        self.check(state, *both)
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("id warm", self.prompts[0])
+        self.assertIn("id main", self.prompts[0])
+
+    def test_strength_and_short_jogs_are_not_asked_about(self):
+        state = {"seen_activities": []}
+        for _ in range(3):
+            self.check(state, ("gym", "WeightTraining", 0), ("jog", "Run", 1))
+        self.assertEqual(self.prompts, [])
+
+    def test_already_discussed_run_is_skipped_and_claude_errors_retry(self):
+        state = {"seen_activities": []}
+        run = ("r", "Run", 10)
+        self.check(state, run)
+        self.reply = coach_bot.CLAUDE_ERRORS[0]
+        self.check(state, run)
+        self.assertEqual((self.sent, state["seen_activities"]), ([], []))
+        self.reply = "SKIP"
+        self.check(state, run)
+        self.assertEqual((self.sent, state["seen_activities"]), ([], ["r"]))
+
+    def test_expired_login_is_reported_once_a_day_after_three_failures(self):
+        state = {}
+        for _ in range(6):
+            self.check(state, error="login")
+        self.assertEqual(self.sent, [coach_bot.LOGIN_ALERT])
+        self.check(state)
+        self.assertNotIn("sync_failures", state)
+
+    def test_monthly_job_runs_on_the_first_only(self):
+        due = lambda d: coach_bot.due_jobs({}, datetime(2026, 12, d, 21, tzinfo=timezone.utc))
+        self.assertIn("monthly", due(1))
+        self.assertNotIn("monthly", due(2))
+
+
+if __name__ == "__main__":
+    unittest.main()

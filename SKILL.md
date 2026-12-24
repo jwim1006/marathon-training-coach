@@ -260,7 +260,8 @@ python3 scripts/marathon_config.py list
 python3 scripts/marathon_config.py get --next
 ```
 
-Race configs stored in `~/.config/marathon-training-coach/marathons.json`.
+Races are stored in Notion when `NOTION_TOKEN` and `NOTION_PAGE_ID` are set, otherwise in
+`~/.config/marathon-training-coach/marathons.json`.
 
 ### 3. Run
 
