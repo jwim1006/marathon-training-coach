@@ -63,6 +63,17 @@ def rep_summary(laps: List[Dict]) -> str:
     return f'{len(reps)} reps, {round(min(sizes) / 100) * 100}–{round(max(sizes) / 100) * 100} m{at}'
 
 
+def rep_pace_for(title: str, reps: str) -> str:
+    """' (reps @ 3:53)' when the detected rep count is one the athlete's own name mentions.
+
+    Detection misreads mixed sets and short jogs, so a count that isn't in the name isn't trusted.
+    """
+    count = re.match(r'\d+', reps)
+    if not count or count.group() not in re.findall(r'\d+', title):
+        return ''
+    return f" (reps @ {reps.rsplit(' @ ', 1)[1]})"
+
+
 def day_cell(activities: List[Dict], sessions: Dict[str, Dict], race: str = '') -> str:
     runs = [a for a in activities if history.is_run(a) and a['km'] >= 0.3]
     parts = []
@@ -73,12 +84,13 @@ def day_cell(activities: List[Dict], sessions: Dict[str, Dict], race: str = '') 
         title = next((r['name'] for r in sorted(runs, key=lambda a: -a['km'])
                       if r['name'] and not AUTO_TITLE.search(r['name'])), '')
         kind = next((KIND_LABELS[k['kind']] for k in kinds if k['kind'] in KIND_LABELS), '')
-        label = race or reps or title or kind
+        # The athlete's own name for a session beats anything worked out from the laps.
+        label = race or (title + rep_pace_for(title, reps) if title else reps or kind)
         total = sum(r['km'] for r in runs)
         head = f'{total:.1f} km'
-        if not reps:
+        if not label or label != reps:
             head += f' @ {pace(main["km"], main["minutes"])}'
-        parts.append(f'**{head}**' if race or reps or kind or main['km'] >= LONG_KM else head)
+        parts.append(f'**{head}**' if race or any(k['kind'] != 'easy' for k in kinds) or main['km'] >= LONG_KM else head)
         if label:
             parts.append(cell_text(label))
         if main['hr']:

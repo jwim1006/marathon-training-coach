@@ -465,6 +465,17 @@ class MarathonPageTests(Isolated):
         self.assertIn("City Marathon, 3:10:00", rows[-1])
         self.assertIn("**0**", rows[-1])                          # the race is not training distance
 
+    def test_the_athletes_session_name_beats_the_detected_reps(self):
+        lap = lambda m, s, hr: {"distance": m, "moving_time": s, "average_heartrate": hr, "max_heartrate": hr,
+                                "average_speed": m / s}
+        laps = [lap(2000, 720, 140)] + [x for _ in range(5) for x in (lap(1000, 245, 188), lap(400, 180, 150))]
+        cell = lambda name: marathon_pages.day_cell(
+            [{"id": "1", "type": "Run", "name": name, "km": 7, "minutes": 35, "hr": 170}],
+            {"1": {"kind": "km_reps", "laps": laps}})
+        self.assertIn("1k + 400m jog x 5 (reps @ 4:05)", cell("1k + 400m jog x 5"))
+        self.assertIn("400m x 16<br />", cell("400m x 16"))      # count disagrees: no guessed pace
+        self.assertIn("5 × 1000 m @ 4:05", cell("Town Running"))
+
     def test_notes_survive_a_rebuild(self):
         notion_plan.setup(self.seed(Races=[self.RACE]), True)
         self.fill()
