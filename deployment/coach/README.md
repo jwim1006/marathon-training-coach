@@ -2,12 +2,12 @@
 
 One container: `coach_bot.py` long-polls your Telegram bot, answers you by running `claude -p` (Sonnet,
 your Claude subscription) in this repo, and posts the daily check (21:00 UTC), the Sunday review and a
-monthly review (1st) into the same conversation, so you can reply directly. It also looks for new runs every
-hour (`COACH_ACTIVITY_POLL_MINUTES`, 0 disables). Key sessions get a breakdown with the feel and effort you
-scored on the watch; easy runs stay quiet unless you marked them Weak or Very weak. The same `compose.yaml` runs on
+monthly review (1st) into the same conversation, so you can reply directly. It also looks for new activities every
+hour (`COACH_ACTIVITY_POLL_MINUTES`, 0 disables) and sends a card for each: numbers laid out by
+`scripts/activity_message.py`, then a short comment from Claude. Weekly volume counts runs and hikes. The same `compose.yaml` runs on
 this PC (Docker Desktop; only while the PC is awake) or on a VPS (24/7).
 
-Telegram commands: `/new` starts a fresh conversation (memory files are kept).
+Telegram commands: `/new` starts a fresh conversation (memory files are kept); `done` checks Garmin straight away.
 
 Memory: `coach-memory/COACH.md`, `MEMORY.md` and `TOOLS.md` are loaded into every conversation; daily
 logs (`coach-memory/logs/`) are read only when needed. The coach writes lasting preferences straight

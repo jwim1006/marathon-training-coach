@@ -7,7 +7,7 @@ One process, standard library only:
     by running `claude -p` in this repo, resuming one ongoing conversation;
   * runs the scheduled daily check, weekly review and monthly comparison in that
     same conversation, so replying to an alert continues the thread;
-  * notices newly synced runs and comments on the key sessions.
+  * notices newly synced activities and sends a card with a short comment for each.
 
 Messages from any other chat are ignored. Claude runs in dontAsk mode with a
 fixed tool allowlist: it can run the coach scripts, read files and edit the
@@ -18,7 +18,7 @@ Env vars:
     CLAUDE_CODE_OAUTH_TOKEN                from `claude setup-token` (subscription)
     COACH_MODEL                            default: sonnet
     COACH_TELEGRAM_POLL                    0 disables polling (schedules still run)
-    COACH_ACTIVITY_POLL_MINUTES            how often to look for new runs, default 60; 0 disables
+    COACH_ACTIVITY_POLL_MINUTES            how often to look for new activities, default 60; 0 disables
     NOTION_TOKEN, NOTION_PAGE_ID           the training plan's home (see scripts/plan_store.py)
 
 Usage:
@@ -28,6 +28,7 @@ Usage:
 """
 
 import argparse
+import html
 import json
 import logging
 import os
@@ -55,7 +56,10 @@ CATCH_UP_WINDOW = timedelta(hours=3)   # run a missed job if we wake up within t
 ACTIVITY_POLL = timedelta(minutes=int(os.environ.get('COACH_ACTIVITY_POLL_MINUTES') or 60))
 ACTIVITY_SETTLE = timedelta(minutes=15)   # warm-up, main set and cool-down often sync separately
 ACTIVITY_TIMEOUT = 120
+CARD_TIMEOUT = 300
 MIN_RUN_KM = 2
+RUN_TYPES = ('Run', 'VirtualRun', 'TrailRun')
+TELEGRAM_LIMIT = 4000
 SYNC_FAILURES_BEFORE_ALERT = 3
 SKIP = 'SKIP'
 
@@ -110,26 +114,14 @@ CONSOLIDATE_PROMPT = (
 )
 
 JOBS = {
-    'daily': {
-        'hour': 21, 'weekday': None,
-        'prompt': (
-            "[Scheduled: Daily Training Check]\n"
-            "Run `python3 scripts/coach_check.py`. Summarise the JSON for the athlete in max 6 short lines, "
-            "alerts first then positives. The JSON has no race fields, so never say there is no race on the "
-            "calendar: take race and plan context from `python3 scripts/notion_plan.py show`. A low weekly_km "
-            "means the week is still in progress, not undertraining. If `checkpoints_due` is not empty, judge "
-            "that checkpoint against the data, tell the athlete pass or miss and what the plan says to do next, and "
-            "record it with `notion_plan.py checkpoint`; if you can't judge it yet, ask for what is "
-            "missing. If something is worth remembering, add it to today's log."
-        ),
-    },
+    'daily': {'hour': 21, 'weekday': None},   # card from activity_message.py, see DAILY_PROMPT
     'weekly': {
         'hour': 21, 'weekday': 6,   # Sunday
         'prompt': (
             "[Scheduled: Weekly Training Report]\n"
             "Run `python3 scripts/weekly_report.py`, then `python3 scripts/history.py week`, "
             "`python3 scripts/history.py compare` and `python3 scripts/notion_plan.py show`. Write the Sunday "
-            "review: the five numbers (km against target, longest run, easy-run HR, strength sessions out of "
+            "review: the five numbers (km against target, counting hikes: `km` plus `hike_km`, longest run, easy-run HR, strength sessions out of "
             "2, any pain), how it compares with the same point in past blocks if a block is under way, and one "
             "focus for next week. The athlete's running coach sets the sessions, so suggest, don't prescribe. Take pain "
             "from the conversation and notes; if unknown, say so. Save the review with `python3 "
@@ -149,18 +141,39 @@ JOBS = {
     },
 }
 
-RUN_PROMPT = (
-    "[Automatic: new run synced from Garmin]\n"
-    "{runs}\n"
-    "These may be parts of one session. Run `python3 scripts/workout_analysis.py --activity-id ID` for each and "
-    "`python3 scripts/workout_notes.py list --last 5`. `athlete_scores` is the feel and effort the athlete gave "
-    "on the watch: never ask for a score, and carry on without one if it is empty.\n"
-    f"- Already discussed or logged (a PLANNED note doesn't count): reply with exactly {SKIP}.\n"
-    f"- Easy run: reply with exactly {SKIP}, unless feel is Weak or Very weak; then send 1 or 2 lines.\n"
-    "- Key session (intervals, tempo, long run or race): judge the raw laps, not averages. Send a short "
-    "breakdown per rep or block, then the scores, and say so if it felt harder than the numbers suggest. Log it "
-    "once with `workout_notes.py add`, passing feel_for_notes as --feel and putting effort in --notes. If this "
-    "key session and the one before it both have feel 4 or lower, say the plan's stop-and-reassess rule applies."
+COMMENT_RULES = (
+    "The athlete gets the card as it is, with your reply underneath, so reply with the comment only: plain "
+    "text, no greeting, no heading, and don't repeat the card's numbers unless you are drawing a conclusion "
+    "from them. Use only figures from the card, the facts or a script. Distances in km. "
+)
+
+ACTIVITY_PROMPT = (
+    "[Automatic: new activity synced from Garmin]\n"
+    "Card:\n{card}\n\nFacts:\n{facts}\n\n"
+    + COMMENT_RULES +
+    "Write 2 to 4 sentences saying what the session means, not what happened: how it compares with the most "
+    "relevant similar past session (give its date), what that says about fitness, recovery or the goal marathon "
+    "pace when relevant, and advice only if there is something to do. Judge reps or stretches, not averages. "
+    "If several things could explain a number, say so instead of picking one. A session just after a race or "
+    "a big jump in volume should be read in that light. Strength and other sports: 1 or 2 sentences.\n"
+    "- `athlete_scores` is the feel and effort given on the watch: never ask for a score. Say so if it felt "
+    "harder than the numbers suggest.\n"
+    "- If you already discussed this session, add only what is new, in one sentence.\n"
+    "- Key session (intervals, tempo, long run or race) not yet in `python3 scripts/workout_notes.py list "
+    "--last 5` as done: log it once with `workout_notes.py add`, passing feel_for_notes as --feel and putting "
+    "effort in --notes. If this key session and the one before it both have feel 4 or lower, say the plan's "
+    "stop-and-reassess rule applies."
+)
+
+DAILY_PROMPT = (
+    "[Scheduled: Daily Training Check]\n"
+    "Card:\n{card}\n\nFacts:\n{facts}\n\n"
+    + COMMENT_RULES +
+    "Reply with the one thing to do or know next, in at most 20 words: what to do about an alert, or what the "
+    f"plan has coming up. If there is nothing useful to add, reply with exactly {SKIP}. If `checkpoints_due` is "
+    "not empty, judge that checkpoint against the data instead, say pass or miss and what the plan says to do "
+    "next in up to 3 short sentences, and record it with `notion_plan.py checkpoint`; if you can't judge it "
+    "yet, ask for what is missing."
 )
 
 LOGIN_ALERT = (
@@ -225,6 +238,28 @@ def send_text(chat_id: str, text: str) -> None:
         telegram('sendMessage', {'chat_id': chat_id, 'text': chunk})
 
 
+def card_text(card: str) -> str:
+    """A card without its HTML tags."""
+    return html.unescape(re.sub(r'</?(?:b|pre)>', '', card))
+
+
+def send_card(chat_id: str, card: str, comment: str = '') -> None:
+    """A laid-out card (Telegram HTML), with the coach's comment underneath."""
+    comment = plain_text(comment).strip()
+    if len(card) + len(html.escape(comment)) > TELEGRAM_LIMIT:
+        send_card(chat_id, card)
+        send_text(chat_id, comment)
+        return
+    text = card + (f'\n\n{html.escape(comment)}' if comment else '')
+    try:
+        telegram('sendMessage', {'chat_id': chat_id, 'text': text, 'parse_mode': 'HTML'})
+    except urllib.error.HTTPError as e:
+        if e.code != 400:
+            raise
+        logger.warning("Telegram refused the card's layout; sending it as plain text")
+        send_text(chat_id, card_text(card) + (f'\n\n{comment}' if comment else ''))
+
+
 # ----------------------------------------------------------------------------
 # Claude
 # ----------------------------------------------------------------------------
@@ -281,12 +316,54 @@ def handle_message(state: dict, chat_id: str, text: str) -> None:
         telegram('sendChatAction', {'chat_id': chat_id, 'action': 'typing'})
     except (urllib.error.URLError, RuntimeError):
         pass
+    if text.strip().lower() in ('done', '/done'):    # "just finished": look now instead of at the next check
+        if check_activities(state, chat_id, datetime.now(timezone.utc), force=True)[0]:
+            return
+        text += "\n[Automatic: Garmin has nothing new yet. If they mean a session just finished, ask them to sync the watch.]"
     reply, state['session_id'] = ask_claude(text, state.get('session_id'))
     save_state(state)
     send_text(chat_id, reply)
 
 
+def activity_message(*args: str):
+    """Run scripts/activity_message.py and return what it prints."""
+    proc = subprocess.run([sys.executable, str(REPO / 'scripts' / 'activity_message.py'), *args], capture_output=True,
+                          text=True, encoding='utf-8', cwd=REPO, timeout=CARD_TIMEOUT)
+    if proc.returncode:
+        raise RuntimeError(f"activity_message.py failed: {proc.stderr.strip()[-500:]}")
+    return json.loads(proc.stdout)
+
+
+def comment_on(state: dict, prompt: str, message: dict) -> str:
+    """Claude's words for under a card, or '' when it has none: the numbers still go out."""
+    try:
+        reply, state['session_id'] = ask_claude(
+            prompt.format(card=card_text(message['card']), facts=json.dumps(message['facts'], ensure_ascii=False)),
+            state.get('session_id'))
+    except subprocess.TimeoutExpired:
+        logger.error("Claude took too long over a comment")
+        return ''
+    reply = reply.strip()
+    return '' if reply in CLAUDE_ERRORS or reply.strip('.') == SKIP else reply
+
+
+def daily_message(state: dict) -> tuple[str, str]:
+    """The daily card and its closing line; ('', '') on a day with nothing to say."""
+    message = activity_message('--daily')
+    if not message:
+        return '', ''
+    comment = comment_on(state, DAILY_PROMPT, message)
+    return message['card'], f'👉 {comment}' if comment else ''
+
+
 def run_job(state: dict, name: str, chat_id: str | None) -> str:
+    if name == 'daily':
+        card, comment = daily_message(state)
+        state.setdefault('last_run', {})[name] = datetime.now(timezone.utc).date().isoformat()
+        save_state(state)
+        if chat_id and card:
+            send_card(chat_id, card, comment)
+        return f'{card_text(card)}\n{comment}'.strip()
     reply, state['session_id'] = ask_claude(JOBS[name]['prompt'], state.get('session_id'))
     state.setdefault('last_run', {})[name] = datetime.now(timezone.utc).date().isoformat()
     save_state(state)
@@ -320,7 +397,7 @@ def due_jobs(state: dict, now: datetime) -> list:
 
 
 # ----------------------------------------------------------------------------
-# New runs
+# New activities
 # ----------------------------------------------------------------------------
 
 def recent_activities() -> dict:
@@ -333,46 +410,50 @@ def recent_activities() -> dict:
         return {'error': 'sync', 'reason': type(e).__name__}
 
 
-def check_new_runs(state: dict, chat_id: str, now: datetime) -> datetime:
-    """Message the athlete about newly synced runs. Returns when to look again."""
+def check_activities(state: dict, chat_id: str, now: datetime, force: bool = False) -> tuple[int, datetime]:
+    """Send a card for each new activity. Returns how many went out and when to look again."""
     result = recent_activities()
     if 'error' in result:
-        note_sync_failure(state, chat_id, result, now)
-        return now + ACTIVITY_POLL
+        if not force:
+            note_sync_failure(state, chat_id, result, now)
+        return 0, now + ACTIVITY_POLL
     state.pop('sync_failures', None)
 
     found = {a['id']: a for a in result['activities']}
     if 'seen_activities' not in state:      # first ever check: everything so far is old news
         state['seen_activities'] = sorted(found)
         save_state(state)
-        return now + ACTIVITY_POLL
+        return 0, now + ACTIVITY_POLL
 
     fresh = [i for i in found if i not in state['seen_activities']]
-    runs = sorted((found[i] for i in fresh if found[i]['type'] in ('Run', 'VirtualRun')), key=lambda a: a['start'])
-    if not any(r['km'] >= MIN_RUN_KM for r in runs):
-        # Nothing to ask about yet. A short warm-up stays unseen, so it is grouped with the run that follows.
-        state['seen_activities'] = remember(state, [i for i in fresh if i not in {r['id'] for r in runs}])
+    runs = sorted((i for i in fresh if found[i]['type'] in RUN_TYPES), key=lambda i: found[i]['start'])
+    ready, again = [i for i in fresh if i not in runs], now + ACTIVITY_POLL
+    if not any(found[i]['km'] >= MIN_RUN_KM for i in runs):
+        # A short warm-up stays unseen, so it is grouped with the run that follows.
         state.pop('pending_runs', None)
-        save_state(state)
-        return now + ACTIVITY_POLL
-    ids = [r['id'] for r in runs]
-    if state.get('pending_runs') != ids:    # wait for the rest of the session to sync
-        state['pending_runs'] = ids
-        save_state(state)
-        return now + ACTIVITY_SETTLE
-
-    listing = '\n'.join(f"- id {r['id']}: {r['name']}, {r['km']} km, started {r['start'][:16]}" for r in runs)
-    reply, state['session_id'] = ask_claude(RUN_PROMPT.format(runs=listing), state.get('session_id'))
-    if reply in CLAUDE_ERRORS:              # keep it pending and try again at the next check
-        save_state(state)
-        return now + ACTIVITY_POLL
-    # Saved before sending: a repeat after a crash is worse than one missed check-in.
-    state['seen_activities'] = remember(state, fresh)
-    state.pop('pending_runs', None)
+    elif force or state.get('pending_runs') == runs:
+        ready += runs
+        state.pop('pending_runs', None)
+    else:                                   # wait for the rest of the session to sync
+        state['pending_runs'] = runs
+        again = now + ACTIVITY_SETTLE
     save_state(state)
-    if reply.strip().strip('.') != SKIP:
-        send_text(chat_id, reply)
-    return now + ACTIVITY_POLL
+
+    sent = 0
+    for message in activity_message(*ready) if ready else []:
+        comment = comment_on(state, ACTIVITY_PROMPT, message)
+        # Saved before sending: a repeat after a crash is worse than one missed message.
+        state['seen_activities'] = remember(state, message['ids'])
+        save_state(state)
+        send_card(chat_id, message['card'], f'💬 {comment}' if comment else '')
+        sent += 1
+    # Anything without a card (not in the history) must not be looked up again at every check.
+    left = [i for i in ready if i not in state['seen_activities']]
+    if left:
+        logger.warning("No card for %s", ', '.join(left))
+        state['seen_activities'] = remember(state, left)
+        save_state(state)
+    return sent, again
 
 
 def remember(state: dict, ids: list) -> list:
@@ -416,9 +497,9 @@ def serve(chat_id: str) -> None:
         if ACTIVITY_POLL and now >= next_activity_check:
             next_activity_check = now + ACTIVITY_POLL
             try:
-                next_activity_check = check_new_runs(state, chat_id, now)
+                next_activity_check = check_activities(state, chat_id, now)[1]
             except Exception:
-                logger.exception("New-run check failed")
+                logger.exception("New-activity check failed")
 
         if not poll:
             time.sleep(POLL_TIMEOUT)
@@ -475,7 +556,8 @@ def main() -> int:
     if args.run_job:
         if args.print:
             # Dry run: throwaway session, state untouched, so tonight's real job still runs
-            print(ask_claude(JOBS[args.run_job]['prompt'], None)[0])
+            print('\n'.join((card_text(p) for p in daily_message({}))) if args.run_job == 'daily'
+                  else ask_claude(JOBS[args.run_job]['prompt'], None)[0])
         else:
             run_job(load_state(), args.run_job, chat_id)
         return 0

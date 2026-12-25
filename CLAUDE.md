@@ -36,6 +36,7 @@ Run from the repo root with `python3` (the `.venv` interpreter locally).
 | Task | Command |
 |---|---|
 | Daily checks (load spikes, 80/20, recovery, streaks) | `scripts/coach_check.py` |
+| Card for an activity or the day, as sent to Telegram | `scripts/activity_message.py ID \| --daily` |
 | Weekly summary | `scripts/weekly_report.py` |
 | This week, races, checkpoints (`--full`: plan text) | `scripts/notion_plan.py show` |
 | Save a review or checkpoint result, change a week | `scripts/notion_plan.py review\|month-review\|checkpoint\|set-week` |

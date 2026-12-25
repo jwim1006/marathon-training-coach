@@ -296,6 +296,8 @@ def week(db: sqlite3.Connection, start: date) -> Dict[str, Any]:
     start = monday(start)
     end = start + timedelta(days=6)
     out = {'week': start.isoformat(), **summarise(load(db, start, end))}
+    # Kept apart from `km`, so past blocks stay comparable on running alone.
+    out['hike_km'] = round(sum(a['km'] for a in load(db, start, end) if a['type'] == 'Hike'), 1)
     out['four_week_average_km'] = round(
         sum(summarise(load(db, start - timedelta(weeks=i), end - timedelta(weeks=i)))['km']
             for i in range(1, 5)) / 4, 1)

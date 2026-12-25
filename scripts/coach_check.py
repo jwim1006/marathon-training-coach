@@ -42,6 +42,7 @@ MIN_ALERT_INTERVAL_SECONDS = 3600
 last_alert_times: Dict[str, float] = {}
 
 logger = setup_logging('training_coach', os.path.join(CONFIG_DIR, 'coach.log'))
+VOLUME_TYPES = {'Run', 'VirtualRun', 'TrailRun', 'Hike'}
 
 # ============================================================================
 # STATE MANAGEMENT
@@ -86,6 +87,11 @@ class CoachState:
 # ANALYSIS FUNCTIONS
 # ============================================================================
 
+def volume_km(a: Dict) -> float:
+    """Distance that counts towards weekly volume: runs and hikes, not rides or swims."""
+    return safe_float(a.get('distance'), 0) / 1000.0 if a.get('type') in VOLUME_TYPES else 0.0
+
+
 def analyze_weekly_load(activities: List[Dict]) -> Tuple[Optional[Dict], float]:
     if not activities:
         return None, 0.0
@@ -98,7 +104,7 @@ def analyze_weekly_load(activities: List[Dict]) -> Tuple[Optional[Dict], float]:
         try:
             act_date = datetime.fromisoformat(a.get('start_date', '').replace('Z', '+00:00'))
             if act_date >= week_start:
-                this_km += safe_float(a.get('distance'), 0) / 1000.0
+                this_km += volume_km(a)
         except (ValueError, TypeError):
             continue
 
@@ -273,7 +279,7 @@ def check_marathon_alignment(activities: List[Dict]) -> Optional[Dict]:
             try:
                 act_date = datetime.fromisoformat(a.get('start_date', '').replace('Z', '+00:00'))
                 if week_start <= act_date < week_end:
-                    km += safe_float(a.get('distance'), 0) / 1000.0
+                    km += volume_km(a)
             except (ValueError, TypeError):
                 continue
         weekly_kms.append(km)
