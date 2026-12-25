@@ -14,7 +14,9 @@ import urllib.error
 
 os.environ.setdefault("XDG_CONFIG_HOME", tempfile.mkdtemp())
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+import activity_message
 import coach_bot
+import coach_check
 import garmin_fetcher
 import history
 import marathon_pages
@@ -578,13 +580,101 @@ class ScoreTests(unittest.TestCase):
             self.assertEqual(workout_notes.analyze_patterns()["avg_feel"], 4)
 
 
-class NewRunTests(unittest.TestCase):
+class CardTests(Isolated):
+    """Made-up sessions."""
+
+    def setUp(self):
+        super().setUp()
+        self.db = history.connect()
+        self.addCleanup(self.db.close)
+        self.details = {}
+        patch = mock.patch.object(activity_message, "laps_of", lambda i: self.details.get(i, {}))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def add(self, i, day, km, minutes, kind="Run", name="Town Running", laps=None, hour=8, **extra):
+        a = {"id": i, "type": kind, "name": name, "start_date": f"2030-01-{day:02}T{hour:02}:00:00Z",
+             "distance": km * 1000, "moving_time": minutes * 60, "elapsed_time": minutes * 60, "average_heartrate": 150}
+        history.upsert(self.db, "garmin", [a])
+        self.details[str(i)] = {**a, "laps": laps or [], **extra}
+
+    @staticmethod
+    def lap(m, s, hr):
+        return {"distance": m, "moving_time": s, "average_heartrate": hr, "max_heartrate": hr, "average_speed": m / s}
+
+    def card(self, *ids):
+        return activity_message.cards(self.db, list(ids))
+
+    def test_week_counts_runs_and_hikes_against_the_target(self):
+        notion_plan.setup(self.seed(Weeks=[{"Week": "2030-01-07", "Start": "2030-01-07", "Target km": "45–60 km"}]), True)
+        self.add(1, 3, 10, 60)
+        self.add(2, 7, 10, 60)
+        self.add(3, 8, 6.5, 90, "Hike", "Hill Hiking")
+        self.add(4, 8, 2, 40, "Swim", "Pool Swim", hour=12)
+        self.add(5, 9, 9, 60)       # later than the card's day
+        got = self.card("3")[0]["card"]
+        self.assertIn("Hike</b> · 6.5 km · 90 min", got)
+        self.assertIn("Week: 16.5 / 45–60 km (run 10.0 + hike 6.5) · last week 10.0", got)
+
+    def test_intervals_show_each_rep_and_compare_with_the_last_similar_session(self):
+        def reps(n, s):
+            return [self.lap(2000, 720, 140)] + [x for _ in range(n) for x in (self.lap(1000, s, 188), self.lap(400, 180, 150))]
+        self.add(1, 2, 7, 35, name="1k x 4", laps=reps(4, 250))
+        history.save_laps(self.db, "garmin", "1", self.details["1"]["laps"], "km_reps")
+        self.add(2, 9, 9, 45, name="1k <hard> x 5", laps=reps(5, 245), feel=50, effort=6)
+        m = self.card("2")[0]
+        self.assertIn("🔥 <b>1k &lt;hard&gt; x 5</b>", m["card"])
+        self.assertIn("5    1.0  4:05  188", m["card"])
+        self.assertIn("Feel: Normal · Effort 6/10", m["card"])
+        self.assertEqual([(s["date"], s["rep_pace"]) for s in m["facts"]["similar_past_sessions"]], [("2030-01-02", "4:10")])
+
+    def test_long_run_in_stretches_and_easy_run_without_a_table(self):
+        self.add(1, 6, 18.2, 91, laps=[self.lap(1000, 300, 160)] * 15 + [self.lap(1000, 290, 170)] * 3 + [self.lap(200, 58, 171)])
+        self.add(2, 7, 8, 52, laps=[self.lap(1000, 390, 140)] * 8)
+        long, easy = (m["card"] for m in self.card("1", "2"))
+        self.assertIn("🏃 <b>Long run</b>\n18.2 km · 5:00/km", long)
+        self.assertIn("1-5    5:00  160", long)
+        self.assertIn("16-18  4:50  170", long)
+        self.assertIn("🟢 <b>Easy run</b>", easy)
+        self.assertNotIn("<pre>", easy)
+
+    def test_only_back_to_back_runs_are_one_session(self):
+        self.add(1, 6, 2, 12)
+        self.add(2, 6, 10, 60, hour=9)
+        self.add(3, 6, 5, 30, hour=18)
+        got = self.card("3", "2", "1")
+        self.assertEqual([m["ids"] for m in got], [["1", "2"], ["3"]])
+        self.assertIn("+ 2.0 km warm-up / cool-down", got[0]["card"])
+
+    def test_daily_card_is_short_and_silent_on_an_empty_day(self):
+        self.add(1, 8, 6.5, 90, "Hike")
+        self.add(2, 8, 0, 34, "WeightTraining", "Strength")
+        day = lambda d, **c: activity_message.daily(self.db, date(2030, 1, d), c)
+        with mock.patch.object(plan_store, "configured", lambda: False), \
+                mock.patch.object(plan_store, "load_races", lambda: []):
+            self.assertIsNone(day(9))
+            got = day(8)["card"]
+            self.assertIn("Today: hike 6.5 km, strength 34 min", got)
+            self.assertIn("✅ No alerts", got)
+            got = day(9, alerts=[{"message": "Load is up"}])["card"]
+        self.assertIn("Today: rest", got)
+        self.assertIn("⚠️ Load is up", got)
+
+    def test_swims_do_not_count_as_weekly_km(self):
+        now = datetime.now(timezone.utc).isoformat()
+        acts = [{"type": t, "start_date": now, "distance": 5000} for t in ("Run", "Hike", "Swim", "Ride")]
+        self.assertEqual(coach_check.analyze_weekly_load(acts)[1], 10)
+
+
+class NewActivityTests(unittest.TestCase):
     NOW = datetime(2026, 12, 24, 9, tzinfo=timezone.utc)
 
     def setUp(self):
         self.sent, self.prompts, self.reply = [], [], "Nice reps."
+        cards = lambda *ids: [{"ids": list(ids), "card": f"<b>{' '.join(ids)}</b>", "facts": {}}]
         for name, value in (("send_text", lambda c, t: self.sent.append(t)), ("save_state", lambda s: None),
-                            ("ask_claude", self.ask)):
+                            ("send_card", lambda c, card, comment="": self.sent.append((card, comment))),
+                            ("activity_message", cards), ("ask_claude", self.ask)):
             patch = mock.patch.object(coach_bot, name, value)
             patch.start()
             self.addCleanup(patch.stop)
@@ -593,13 +683,13 @@ class NewRunTests(unittest.TestCase):
         self.prompts.append(prompt)
         return self.reply, "s"
 
-    def check(self, state, *acts, error=None):
+    def check(self, state, *acts, error=None, force=False):
         result = {"error": error} if error else {"activities": [
             {"id": i, "type": kind, "name": i, "start": "2026-12-24T08:00:00Z", "km": km} for i, kind, km in acts]}
         with mock.patch.object(coach_bot, "recent_activities", lambda: result):
-            return coach_bot.check_new_runs(state, "1", self.NOW) - self.NOW
+            return coach_bot.check_activities(state, "1", self.NOW, force)[1] - self.NOW
 
-    def test_first_check_is_silent_then_a_run_is_asked_about_once(self):
+    def test_first_check_is_silent_then_a_run_is_sent_once(self):
         state = {}
         self.check(state, ("old", "Run", 10))
         self.assertEqual(self.check(state, ("old", "Run", 10), ("warm", "Run", 3)), coach_bot.ACTIVITY_SETTLE)
@@ -608,26 +698,45 @@ class NewRunTests(unittest.TestCase):
         self.assertEqual(self.sent, [])
         self.check(state, *both)
         self.check(state, *both)
-        self.assertEqual(len(self.sent), 1)
-        self.assertIn("id warm", self.prompts[0])
-        self.assertIn("id main", self.prompts[0])
+        self.assertEqual(self.sent, [("<b>warm main</b>", "💬 Nice reps.")])
+        self.assertIn("warm main", self.prompts[0])
 
-    def test_strength_and_short_jogs_are_not_asked_about(self):
+    def test_strength_is_sent_at_once_and_a_short_jog_waits(self):
         state = {"seen_activities": []}
         for _ in range(3):
             self.check(state, ("gym", "WeightTraining", 0), ("jog", "Run", 1))
-        self.assertEqual(self.prompts, [])
+        self.assertEqual(self.sent, [("<b>gym</b>", "💬 Nice reps.")])
+        self.assertEqual(state["seen_activities"], ["gym"])
 
-    def test_already_discussed_run_is_skipped_and_claude_errors_retry(self):
-        state = {"seen_activities": []}
-        run = ("r", "Run", 10)
-        self.check(state, run)
+    def test_numbers_still_go_out_when_claude_fails(self):
         self.reply = coach_bot.CLAUDE_ERRORS[0]
-        self.check(state, run)
-        self.assertEqual((self.sent, state["seen_activities"]), ([], []))
+        self.check({"seen_activities": []}, ("r", "Run", 10), force=True)
+        self.assertEqual(self.sent, [("<b>r</b>", "")])
+
+    def test_an_activity_without_a_card_is_not_looked_up_forever(self):
+        state = {"seen_activities": []}
+        with mock.patch.object(coach_bot, "activity_message", lambda *ids: []):
+            self.check(state, ("x", "Swim", 1))
+        self.assertEqual((self.sent, state["seen_activities"]), ([], ["x"]))
+
+    def test_done_checks_now_and_otherwise_reaches_the_coach(self):
+        state = {"seen_activities": []}
+        result = {"activities": [{"id": "r", "type": "Run", "name": "", "start": "2026", "km": 9}]}
+        with mock.patch.object(coach_bot, "recent_activities", lambda: result), \
+                mock.patch.object(coach_bot, "telegram", lambda *a, **k: None):
+            coach_bot.handle_message(state, "1", "Done")
+            coach_bot.handle_message(state, "1", "Done")
+        self.assertEqual(self.sent, [("<b>r</b>", "💬 Nice reps."), "Nice reps."])
+        self.assertIn("nothing new", self.prompts[-1])
+
+    def test_daily_is_silent_without_a_card_and_drops_an_empty_comment(self):
+        with mock.patch.object(coach_bot, "activity_message", lambda *a: None):
+            coach_bot.run_job({}, "daily", "1")
+        self.assertEqual((self.sent, self.prompts), ([], []))
         self.reply = "SKIP"
-        self.check(state, run)
-        self.assertEqual((self.sent, state["seen_activities"]), ([], ["r"]))
+        with mock.patch.object(coach_bot, "activity_message", lambda *a: {"card": "<b>--daily</b>", "facts": {}}):
+            coach_bot.run_job({}, "daily", "1")
+        self.assertEqual(self.sent, [("<b>--daily</b>", "")])
 
     def test_expired_login_is_reported_once_a_day_after_three_failures(self):
         state = {}
@@ -641,6 +750,20 @@ class NewRunTests(unittest.TestCase):
         due = lambda d: coach_bot.due_jobs({}, datetime(2026, 12, d, 21, tzinfo=timezone.utc))
         self.assertIn("monthly", due(1))
         self.assertNotIn("monthly", due(2))
+
+
+class SendCardTests(unittest.TestCase):
+    def test_comment_is_escaped_and_a_refused_layout_goes_out_as_plain_text(self):
+        calls = []
+
+        def telegram(method, payload, timeout=30):
+            calls.append(payload)
+            if payload.get("parse_mode"):
+                raise urllib.error.HTTPError("u", 400, "bad", email.message.Message(), io.BytesIO())
+        with mock.patch.object(coach_bot, "telegram", telegram):
+            coach_bot.send_card("1", "<b>5k &amp; hills</b>", "HR < 150")
+        self.assertEqual(calls[0]["text"], "<b>5k &amp; hills</b>\n\nHR &lt; 150")
+        self.assertEqual(calls[1]["text"], "5k & hills\n\nHR < 150")
 
 
 if __name__ == "__main__":
